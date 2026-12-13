@@ -1,0 +1,922 @@
+package com.example.util
+
+import android.content.ClipData
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.graphics.pdf.PdfDocument
+import android.net.Uri
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
+import androidx.core.content.FileProvider
+import com.example.data.localization.HipStrings
+import com.example.data.model.BillType
+import com.example.data.model.Invoice
+import com.example.data.model.PdfFormat
+import com.example.data.model.UserProfile
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
+import com.google.zxing.qrcode.QRCodeWriter
+import java.io.File
+import java.io.FileOutputStream
+import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+object UpiQrUtils {
+
+    fun buildDynamicUpiUri(
+        upiId: String,
+        shopName: String,
+        amount: Double,
+        billNumber: String
+    ): String {
+        val cleanUpi = upiId.trim()
+        if (cleanUpi.isBlank() || !cleanUpi.contains("@")) return ""
+        // Keep pn & tn free of spaces/%20 so WhatsApp and every OEM UPI parser keeps the link unbroken
+        val safeShop = shopName.trim()
+            .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            .replace(Regex("_+"), "_")
+            .trim('_')
+            .ifBlank { "Shop" }
+            .take(28)
+        val safeBill = billNumber.trim()
+            .replace(Regex("[^a-zA-Z0-9_-]"), "")
+            .ifBlank { "BILL" }
+            .take(24)
+        val amountStr = IndianCurrencyFormatter.formatInrExactDecimals(amount)
+        return "upi://pay?pa=$cleanUpi&pn=$safeShop&am=$amountStr&cu=INR&tn=Bill-$safeBill"
+    }
+
+    fun buildProUpiUri(
+        upiId: String,
+        appName: String = "HIP",
+        amount: Double = 199.0
+    ): String {
+        val cleanUpi = upiId.trim()
+        if (cleanUpi.isBlank() || !cleanUpi.contains("@")) return ""
+        val safeAppName = appName.trim().ifBlank { "HIP" }
+        val encodedName = URLEncoder.encode(safeAppName, "UTF-8").replace("+", "%20")
+        val encodedNote = URLEncoder.encode("$safeAppName Pro Plan", "UTF-8").replace("+", "%20")
+        val amountStr = IndianCurrencyFormatter.formatInrExactDecimals(amount)
+        return "upi://pay?pa=$cleanUpi&pn=$encodedName&am=$amountStr&cu=INR&tn=$encodedNote"
+    }
+
+    fun generateQrBitmap(content: String, sizePx: Int = 512): Bitmap? {
+        if (content.isBlank()) return null
+        return try {
+            val hints = mapOf(
+                EncodeHintType.MARGIN to 1,
+                EncodeHintType.CHARACTER_SET to "UTF-8"
+            )
+            val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx, hints)
+            val pixels = IntArray(sizePx * sizePx)
+            val darkColor = Color.parseColor("#0F172A")
+            val lightColor = Color.WHITE
+            for (y in 0 until sizePx) {
+                val offset = y * sizePx
+                for (x in 0 until sizePx) {
+                    pixels[offset + x] = if (matrix[x, y]) darkColor else lightColor
+                }
+            }
+            Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888).apply {
+                setPixels(pixels, 0, sizePx, 0, 0, sizePx, sizePx)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Builds an Intent that directly opens an installed UPI app (PhonePe, GPay, Paytm, BHIM, etc.)
+     * to pay the exact amount to the configured UPI ID. Intended to be launched via
+     * ActivityResultContracts.StartActivityForResult() so UPI apps do not reject NEW_TASK flags.
+     */
+    fun buildUpiPaymentIntent(
+        context: Context,
+        upiUri: String,
+        chooserTitle: String = "Pay via UPI App"
+    ): Intent? {
+        if (upiUri.isBlank()) return null
+        val baseIntent = Intent(Intent.ACTION_VIEW, Uri.parse(upiUri)).apply {
+            addCategory(Intent.CATEGORY_DEFAULT)
+        }
+        val pm = context.packageManager
+        val resolved = pm.queryIntentActivities(baseIntent, PackageManager.MATCH_DEFAULT_ONLY)
+        return when {
+            resolved.size == 1 -> {
+                val info = resolved[0].activityInfo
+                Intent(baseIntent).setClassName(info.packageName, info.name)
+            }
+            resolved.size > 1 -> Intent.createChooser(baseIntent, chooserTitle)
+            baseIntent.resolveActivity(pm) != null -> Intent.createChooser(baseIntent, chooserTitle)
+            else -> null
+        }
+    }
+
+    /**
+     * Parses the standard NPCI UPI intent response returned by Indian UPI apps.
+     */
+    fun isUpiPaymentSuccess(data: Intent?): Boolean {
+        if (data == null) return false
+        val directStatus = data.getStringExtra("Status").orEmpty()
+        if (directStatus.equals("SUCCESS", ignoreCase = true)) return true
+        val response = data.getStringExtra("response").orEmpty()
+        if (response.isBlank()) return false
+        val params = response.split("&").associate { pair ->
+            val parts = pair.split("=", limit = 2)
+            parts[0].lowercase(Locale.US) to parts.getOrElse(1) { "" }
+        }
+        val status = params["status"].orEmpty()
+        return status.equals("success", ignoreCase = true) ||
+            status.equals("submitted", ignoreCase = true)
+    }
+
+    fun launchUpiPaymentIntent(
+        context: Context,
+        upiUri: String,
+        chooserTitle: String = "Pay via UPI App"
+    ): Boolean {
+        val intent = buildUpiPaymentIntent(context, upiUri, chooserTitle) ?: return false
+        return try {
+            if (context !is android.app.Activity) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+}
+
+object InvoiceShareUtils {
+
+    fun resolveShopName(invoice: Invoice, profile: UserProfile?): String {
+        return profile?.shopName?.trim()?.takeIf { it.isNotBlank() }
+            ?: invoice.shopName.trim().takeIf {
+                it.isNotBlank() && !it.equals("HIP Shop", ignoreCase = true)
+            }
+            ?: profile?.ownerName?.trim()?.takeIf { it.isNotBlank() }
+            ?: "My Shop"
+    }
+
+    private fun sanitizeFilePrefix(value: String, fallback: String): String {
+        val cleaned = value.trim()
+            .replace(Regex("[^\\p{L}\\p{N}_-]+"), "_")
+            .replace(Regex("_+"), "_")
+            .trim('_')
+            .take(32)
+        return cleaned.ifBlank { fallback }
+    }
+
+    fun buildWhatsAppMessage(
+        invoice: Invoice,
+        profile: UserProfile?,
+        strings: HipStrings
+    ): String {
+        val shopName = resolveShopName(invoice, profile)
+        val header = if (BillType.fromCode(invoice.billType) == BillType.TAX_INVOICE) {
+            strings.taxInvoiceHeader
+        } else {
+            strings.estimateHeader
+        }
+        val sb = StringBuilder()
+        sb.append("*$shopName*\n")
+        if (!profile?.mobile.isNullOrBlank()) {
+            sb.append("Ph: ${profile?.mobile}\n")
+        }
+        sb.append("━━━━━━━━━━━━━━━\n")
+        sb.append("*$header*\n")
+        sb.append("${strings.waBillNo}: ${invoice.billNumber}\n")
+        sb.append("${strings.dateLabel}: ${invoice.dateKey}\n")
+        sb.append("${strings.waCustomer}: ${invoice.customerName}\n")
+        sb.append("━━━━━━━━━━━━━━━\n")
+        sb.append("*${strings.waItems}:*\n")
+        invoice.items.forEachIndexed { index, item ->
+            val qtyStr = if (item.quantity % 1.0 == 0.0) item.quantity.toLong().toString() else item.quantity.toString()
+            sb.append(
+                "${index + 1}. ${item.name} ($qtyStr ${item.unit} × ${IndianCurrencyFormatter.formatInr(item.rate)}) = *${IndianCurrencyFormatter.formatInr(item.amount)}*\n"
+            )
+        }
+        sb.append("━━━━━━━━━━━━━━━\n")
+        sb.append("${strings.subtotalLabel}: ${IndianCurrencyFormatter.formatInr(invoice.subtotal)}\n")
+        if (invoice.discountAmount > 0.0) {
+            sb.append("${strings.discountLabel}: -${IndianCurrencyFormatter.formatInr(invoice.discountAmount)}\n")
+        }
+        if (invoice.gstPercent > 0) {
+            sb.append("GST (${invoice.gstPercent}%): ${IndianCurrencyFormatter.formatInr(invoice.gstAmount)}\n")
+        }
+        sb.append("*${strings.waTotalPayable}: ${IndianCurrencyFormatter.formatInr(invoice.grandTotal)}*\n")
+        val effectiveUpiId = invoice.shopUpiId.trim().takeIf { it.contains("@") }
+            ?: profile?.upiId?.trim().takeIf { it?.contains("@") == true }.orEmpty()
+        val isPaid = com.example.data.model.PaymentStatus.fromCode(invoice.paymentStatus) ==
+            com.example.data.model.PaymentStatus.PAID
+        if (isPaid) {
+            sb.append("\n✅ *${strings.statusPaid}*\n")
+        } else if (effectiveUpiId.isNotBlank() || invoice.upiUri.isNotBlank()) {
+            sb.append("\n*${strings.waPayWithUpi}:*\n")
+            sb.append("${strings.waScanQrHint}\n")
+        }
+        sb.append("\n_${strings.waFooter} • ${shopName}_")
+        return sb.toString()
+    }
+
+    /**
+     * Opens WhatsApp directly (com.whatsapp -> com.whatsapp.w4b) with ONLY the exact-amount UPI QR Code
+     * image attached + clean itemized bill summary caption (no raw UPI link text).
+     */
+    fun shareInvoiceOnWhatsApp(
+        context: Context,
+        invoice: Invoice,
+        profile: UserProfile?,
+        strings: HipStrings
+    ) {
+        val text = buildWhatsAppMessage(invoice, profile, strings)
+        val shopName = resolveShopName(invoice, profile)
+        val effectiveUpiId = invoice.shopUpiId.trim().takeIf { it.contains("@") }
+            ?: profile?.upiId?.trim().takeIf { it?.contains("@") == true }.orEmpty()
+        val freshUpiUri = if (effectiveUpiId.contains("@")) {
+            UpiQrUtils.buildDynamicUpiUri(
+                upiId = effectiveUpiId,
+                shopName = shopName,
+                amount = invoice.grandTotal,
+                billNumber = invoice.billNumber
+            )
+        } else {
+            invoice.upiUri
+        }
+        val isPaid = com.example.data.model.PaymentStatus.fromCode(invoice.paymentStatus) ==
+            com.example.data.model.PaymentStatus.PAID
+
+        val qrFile = if (freshUpiUri.isNotBlank()) {
+            runCatching {
+                generateWhatsAppQrCardPng(
+                    context = context,
+                    invoice = invoice,
+                    shopName = shopName,
+                    upiUri = freshUpiUri,
+                    isPaid = isPaid,
+                    strings = strings
+                )
+            }.getOrNull()
+        } else {
+            null
+        }
+
+        if (qrFile == null || !qrFile.exists()) {
+            shareOnWhatsApp(context, text)
+            return
+        }
+
+        val uri = FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            qrFile
+        )
+        val imageIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "image/png"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_TEXT, text)
+            clipData = ClipData.newRawUri("$shopName Payment QR", uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+
+        // 1. Open standard WhatsApp directly
+        try {
+            context.startActivity(Intent(imageIntent).setPackage("com.whatsapp"))
+            return
+        } catch (_: Exception) {
+            // Try WhatsApp Business next
+        }
+
+        // 2. Open WhatsApp Business directly
+        try {
+            context.startActivity(Intent(imageIntent).setPackage("com.whatsapp.w4b"))
+            return
+        } catch (_: Exception) {
+            // Fall back to system chooser only if neither WhatsApp app is installed
+        }
+
+        context.startActivity(Intent.createChooser(imageIntent, strings.shareWhatsappBtn))
+    }
+
+    private fun generateWhatsAppQrCardPng(
+        context: Context,
+        invoice: Invoice,
+        shopName: String,
+        upiUri: String,
+        isPaid: Boolean,
+        strings: HipStrings
+    ): File? {
+        val qrBitmap = UpiQrUtils.generateQrBitmap(upiUri, 640) ?: return null
+        val width = 1080
+        val height = 1280
+        val cardBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(cardBitmap)
+
+        val royalBlue = Color.parseColor("#1E3A8A")
+        val emerald = Color.parseColor("#059669")
+        val emeraldSoft = Color.parseColor("#ECFDF5")
+        val ink = Color.parseColor("#0F172A")
+        val muted = Color.parseColor("#475569")
+        val border = Color.parseColor("#CBD5E1")
+
+        canvas.drawColor(Color.WHITE)
+
+        // Royal Blue Top Shop Header
+        val headerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = royalBlue }
+        canvas.drawRect(0f, 0f, width.toFloat(), 216f, headerPaint)
+
+        val cx = width / 2f
+        val shopPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 50f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
+        val subHeaderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#DBEAFE")
+            textSize = 28f
+            textAlign = Paint.Align.CENTER
+        }
+        canvas.drawText(shopName.take(28), cx, 102f, shopPaint)
+        canvas.drawText("${invoice.billNumber}  •  ${invoice.dateKey}", cx, 158f, subHeaderPaint)
+
+        // Exact Amount Banner
+        val bannerRect = RectF(72f, 250f, width - 72f, 412f)
+        val bannerBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = emeraldSoft }
+        val bannerStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = emerald
+            style = Paint.Style.STROKE
+            strokeWidth = 3f
+        }
+        canvas.drawRoundRect(bannerRect, 26f, 26f, bannerBg)
+        canvas.drawRoundRect(bannerRect, 26f, 26f, bannerStroke)
+
+        val customerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = ink
+            textSize = 32f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
+        val totalPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = emerald
+            textSize = 62f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
+        canvas.drawText("${strings.billedToLabel}: ${invoice.customerName.take(26)}", cx, 308f, customerPaint)
+        canvas.drawText(IndianCurrencyFormatter.formatInr(invoice.grandTotal), cx, 386f, totalPaint)
+
+        // Large High-Contrast Exact-Amount QR Code
+        val qrFrame = RectF(190f, 452f, 890f, 1152f)
+        val frameStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = if (isPaid) emerald else border
+            style = Paint.Style.STROKE
+            strokeWidth = if (isPaid) 5f else 3f
+        }
+        canvas.drawRoundRect(qrFrame, 32f, 32f, frameStroke)
+
+        val qrDest = Rect(220, 482, 860, 1122)
+        canvas.drawBitmap(qrBitmap, null, qrDest, null)
+        qrBitmap.recycle()
+
+        if (isPaid) {
+            drawPaidStampOverQr(canvas, qrDest, strings.statusPaid)
+        }
+
+        // Bottom Scan Hint
+        val hintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = muted
+            textSize = 28f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
+        val footerText = if (isPaid) {
+            "${strings.statusPaid}  •  ${shopName.take(24)}"
+        } else {
+            "Scan & Pay to ${shopName.take(26)}"
+        }
+        canvas.drawText(footerText, cx, 1218f, hintPaint)
+
+        val dir = File(context.cacheDir, "invoices").apply { mkdirs() }
+        val safeShop = sanitizeFilePrefix(shopName, "Shop")
+        val safeBillNo = invoice.billNumber.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+        val file = File(dir, "${safeShop}_${safeBillNo}_qr.png")
+        FileOutputStream(file).use { out ->
+            cardBitmap.compress(Bitmap.CompressFormat.PNG, 95, out)
+        }
+        cardBitmap.recycle()
+        return file
+    }
+
+    fun shareOnWhatsApp(context: Context, text: String) {
+        // 1. Open standard WhatsApp directly
+        try {
+            val waIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, text)
+                setPackage("com.whatsapp")
+            }
+            context.startActivity(waIntent)
+            return
+        } catch (_: Exception) {
+            // Try WhatsApp Business next
+        }
+
+        // 2. Open WhatsApp Business directly
+        try {
+            val waBizIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, text)
+                setPackage("com.whatsapp.w4b")
+            }
+            context.startActivity(waBizIntent)
+            return
+        } catch (_: Exception) {
+            // Try WhatsApp universal send link next
+        }
+
+        // 3. Direct WhatsApp universal link fallback (handles OEM package-visibility quirks)
+        try {
+            val encodedText = URLEncoder.encode(text, "UTF-8")
+            val waUrlIntent = Intent(
+                Intent.ACTION_VIEW,
+                Uri.parse("https://api.whatsapp.com/send?text=$encodedText")
+            )
+            context.startActivity(waUrlIntent)
+            return
+        } catch (_: Exception) {
+            // Final fallback to system share sheet if WhatsApp is not installed at all
+        }
+
+        val fallback = Intent.createChooser(
+            Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, text)
+            },
+            "Share Invoice"
+        )
+        context.startActivity(fallback)
+    }
+
+    fun generateAndSharePdf(
+        context: Context,
+        invoice: Invoice,
+        profile: UserProfile?,
+        format: PdfFormat,
+        strings: HipStrings
+    ): Result<File> {
+        return try {
+            val shopName = resolveShopName(invoice, profile)
+            val file = generateInvoicePdfFile(context, invoice, profile, format, strings)
+            val uri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                file
+            )
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "application/pdf"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, "$shopName - ${invoice.billNumber}")
+                putExtra(Intent.EXTRA_TEXT, "$shopName • ${invoice.billNumber} (${invoice.customerName})")
+                clipData = ClipData.newRawUri("$shopName ${invoice.billNumber}", uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(Intent.createChooser(shareIntent, strings.downloadPdfBtn))
+            Result.success(file)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private fun generateInvoicePdfFile(
+        context: Context,
+        invoice: Invoice,
+        profile: UserProfile?,
+        format: PdfFormat,
+        strings: HipStrings
+    ): File {
+        val pdfDocument = PdfDocument()
+        try {
+            if (format == PdfFormat.A4) {
+                drawA4Page(pdfDocument, invoice, profile, strings)
+            } else {
+                drawThermal80mmPage(pdfDocument, invoice, profile, strings)
+            }
+
+            val dir = File(context.cacheDir, "invoices").apply { mkdirs() }
+            val shopName = resolveShopName(invoice, profile)
+            val safeShop = sanitizeFilePrefix(shopName, "Shop")
+            val safeBillNo = invoice.billNumber.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+            val suffix = if (format == PdfFormat.A4) "A4" else "80mm"
+            val file = File(dir, "${safeShop}_${safeBillNo}_$suffix.pdf")
+            FileOutputStream(file).use { out ->
+                pdfDocument.writeTo(out)
+            }
+            return file
+        } finally {
+            pdfDocument.close()
+        }
+    }
+
+    private fun drawA4Page(
+        pdfDocument: PdfDocument,
+        invoice: Invoice,
+        profile: UserProfile?,
+        strings: HipStrings
+    ) {
+        val pageWidth = 595
+        val pageHeight = 842
+        val pageInfo = PdfDocument.PageInfo.Builder(pageWidth, pageHeight, 1).create()
+        val page = pdfDocument.startPage(pageInfo)
+        val canvas = page.canvas
+
+        val royalBlue = Color.parseColor("#1E3A8A")
+        val emerald = Color.parseColor("#059669")
+        val ink = Color.parseColor("#0F172A")
+        val muted = Color.parseColor("#475569")
+        val border = Color.parseColor("#CBD5E1")
+
+        val headerBg = Paint().apply { color = royalBlue }
+        canvas.drawRect(0f, 0f, pageWidth.toFloat(), 112f, headerBg)
+
+        val shopTitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 22f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        val whiteSubPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#DBEAFE")
+            textSize = 11f
+        }
+        val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 12f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textAlign = Paint.Align.RIGHT
+        }
+
+        val shopName = resolveShopName(invoice, profile)
+        val docHeader = if (BillType.fromCode(invoice.billType) == BillType.TAX_INVOICE) {
+            strings.taxInvoiceHeader
+        } else {
+            strings.estimateHeader
+        }
+
+        canvas.drawText(shopName, 36f, 44f, shopTitlePaint)
+        canvas.drawText(docHeader, pageWidth - 36f, 42f, badgePaint)
+
+        var subY = 64f
+        if (!profile?.address.isNullOrBlank()) {
+            canvas.drawText(profile?.address.orEmpty().take(75), 36f, subY, whiteSubPaint)
+            subY += 16f
+        }
+        val contactLine = buildString {
+            if (!profile?.mobile.isNullOrBlank()) append("Ph: ${profile?.mobile}   ")
+            if (!profile?.gstNumber.isNullOrBlank()) append("GSTIN: ${profile?.gstNumber}")
+        }
+        if (contactLine.isNotBlank()) {
+            canvas.drawText(contactLine, 36f, subY, whiteSubPaint)
+        }
+
+        val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = muted
+            textSize = 10f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        val valuePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = ink
+            textSize = 12f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = ink
+            textSize = 11f
+        }
+        val rightBodyPaint = Paint(bodyPaint).apply { textAlign = Paint.Align.RIGHT }
+        val rightBoldPaint = Paint(valuePaint).apply { textAlign = Paint.Align.RIGHT }
+
+        // Customer & Invoice meta box
+        var y = 140f
+        canvas.drawText(strings.billedToLabel.uppercase(), 36f, y, labelPaint)
+        canvas.drawText(strings.billNoLabel.uppercase(), 360f, y, labelPaint)
+        canvas.drawText(strings.dateLabel.uppercase(), 480f, y, labelPaint)
+        y += 18f
+        canvas.drawText(invoice.customerName, 36f, y, valuePaint)
+        canvas.drawText(invoice.billNumber, 360f, y, valuePaint)
+        canvas.drawText(invoice.dateKey.ifBlank { todayIso() }, 480f, y, bodyPaint)
+
+        y += 24f
+        val linePaint = Paint().apply {
+            color = border
+            strokeWidth = 1f
+        }
+        val tableHeaderBg = Paint().apply { color = Color.parseColor("#F1F5F9") }
+        canvas.drawRect(36f, y, pageWidth - 36f, y + 26f, tableHeaderBg)
+        canvas.drawText("#", 44f, y + 17f, labelPaint)
+        canvas.drawText(strings.itemNameLabel, 72f, y + 17f, labelPaint)
+        canvas.drawText(strings.qtyLabel, 340f, y + 17f, labelPaint)
+        canvas.drawText(strings.rateLabel, 430f, y + 17f, labelPaint)
+        canvas.drawText(strings.amountLabel, pageWidth - 44f, y + 17f, Paint(labelPaint).apply { textAlign = Paint.Align.RIGHT })
+
+        y += 42f
+        invoice.items.take(22).forEachIndexed { idx, item ->
+            canvas.drawText("${idx + 1}", 44f, y, bodyPaint)
+            canvas.drawText(item.name.take(36), 72f, y, bodyPaint)
+            val qtyStr = if (item.quantity % 1.0 == 0.0) item.quantity.toLong().toString() else item.quantity.toString()
+            canvas.drawText("$qtyStr ${item.unit}", 340f, y, bodyPaint)
+            canvas.drawText(IndianCurrencyFormatter.formatInr(item.rate), 430f, y, bodyPaint)
+            canvas.drawText(IndianCurrencyFormatter.formatInr(item.amount), pageWidth - 44f, y, rightBodyPaint)
+            y += 10f
+            canvas.drawLine(36f, y, pageWidth - 36f, y, linePaint)
+            y += 18f
+        }
+
+        // Totals block on right + Amount in words on left
+        y += 10f
+        val summaryStartY = y
+        val wordsTitle = strings.amountInWordsLabel
+        canvas.drawText(wordsTitle, 36f, summaryStartY, labelPaint)
+        val wordsPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = ink
+            textSize = 11f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.ITALIC)
+        }
+        val wordsText = IndianNumberToWords.toRupeesWords(invoice.grandTotal)
+        drawWrappedText(canvas, wordsText, 36f, summaryStartY + 8f, 270, wordsPaint)
+
+        var sumY = summaryStartY
+        canvas.drawText(strings.subtotalLabel, 360f, sumY, bodyPaint)
+        canvas.drawText(IndianCurrencyFormatter.formatInr(invoice.subtotal), pageWidth - 44f, sumY, rightBodyPaint)
+        sumY += 18f
+        if (invoice.discountAmount > 0.0) {
+            canvas.drawText(strings.discountLabel, 360f, sumY, bodyPaint)
+            canvas.drawText("-${IndianCurrencyFormatter.formatInr(invoice.discountAmount)}", pageWidth - 44f, sumY, rightBodyPaint)
+            sumY += 18f
+        }
+        if (invoice.gstPercent > 0) {
+            canvas.drawText("GST (${invoice.gstPercent}%)", 360f, sumY, bodyPaint)
+            canvas.drawText(IndianCurrencyFormatter.formatInr(invoice.gstAmount), pageWidth - 44f, sumY, rightBodyPaint)
+            sumY += 18f
+        }
+        sumY += 6f
+        val totalBoxPaint = Paint().apply { color = Color.parseColor("#ECFDF5") }
+        canvas.drawRect(350f, sumY - 16f, pageWidth - 36f, sumY + 14f, totalBoxPaint)
+        val totalTitlePaint = Paint(valuePaint).apply { color = emerald; textSize = 13f }
+        val totalValPaint = Paint(rightBoldPaint).apply { color = emerald; textSize = 14f }
+        canvas.drawText(strings.grandTotalLabel, 360f, sumY + 4f, totalTitlePaint)
+        canvas.drawText(IndianCurrencyFormatter.formatInr(invoice.grandTotal), pageWidth - 44f, sumY + 4f, totalValPaint)
+
+        // UPI QR Code block (with PAID stamp overlay when marked paid)
+        val qrY = maxOf(sumY + 42f, summaryStartY + 80f)
+        val effectiveUpiId = invoice.shopUpiId.trim().takeIf { it.contains("@") }
+            ?: profile?.upiId?.trim().takeIf { it?.contains("@") == true }.orEmpty()
+        val effectiveUpiUri = if (effectiveUpiId.contains("@")) {
+            UpiQrUtils.buildDynamicUpiUri(effectiveUpiId, shopName, invoice.grandTotal, invoice.billNumber)
+        } else {
+            invoice.upiUri
+        }
+        val isPaid = com.example.data.model.PaymentStatus.fromCode(invoice.paymentStatus) ==
+            com.example.data.model.PaymentStatus.PAID
+        if (effectiveUpiUri.isNotBlank() && qrY + 140f < pageHeight - 30f) {
+            val qrBitmap = UpiQrUtils.generateQrBitmap(effectiveUpiUri, 260)
+            if (qrBitmap != null) {
+                val dest = Rect(36, qrY.toInt(), 156, (qrY + 120).toInt())
+                canvas.drawBitmap(qrBitmap, null, dest, null)
+                qrBitmap.recycle()
+                if (isPaid) {
+                    drawPaidStampOverQr(canvas, dest, strings.statusPaid)
+                }
+                canvas.drawText(
+                    if (isPaid) strings.statusPaid else strings.scanToPayTitle,
+                    174f,
+                    qrY + 26f,
+                    valuePaint
+                )
+                canvas.drawText("UPI ID: $effectiveUpiId", 174f, qrY + 46f, bodyPaint)
+                canvas.drawText(
+                    "${strings.grandTotalLabel}: ${IndianCurrencyFormatter.formatInr(invoice.grandTotal)}",
+                    174f,
+                    qrY + 66f,
+                    totalTitlePaint
+                )
+            }
+        }
+
+        // Footer (Shop Name only, no app branding)
+        canvas.drawText(
+            "$shopName • ${strings.waFooter}",
+            36f,
+            pageHeight - 28f,
+            labelPaint
+        )
+
+        pdfDocument.finishPage(page)
+    }
+
+    private fun drawThermal80mmPage(
+        pdfDocument: PdfDocument,
+        invoice: Invoice,
+        profile: UserProfile?,
+        strings: HipStrings
+    ) {
+        val pageWidth = 226 // ~80mm at 72dpi
+        val shopName = resolveShopName(invoice, profile)
+        val effectiveUpiId = invoice.shopUpiId.trim().takeIf { it.contains("@") }
+            ?: profile?.upiId?.trim().takeIf { it?.contains("@") == true }.orEmpty()
+        val effectiveUpiUri = if (effectiveUpiId.contains("@")) {
+            UpiQrUtils.buildDynamicUpiUri(effectiveUpiId, shopName, invoice.grandTotal, invoice.billNumber)
+        } else {
+            invoice.upiUri
+        }
+        val qrHeight = if (effectiveUpiUri.isNotBlank()) 136 else 0
+        val estimatedHeight = 264 + (invoice.items.size * 28) + qrHeight
+        val pageHeight = estimatedHeight.coerceIn(360, 1400)
+
+        val pageInfo = PdfDocument.PageInfo.Builder(pageWidth, pageHeight, 1).create()
+        val page = pdfDocument.startPage(pageInfo)
+        val canvas = page.canvas
+
+        val centerBold = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.BLACK
+            textSize = 11f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
+        val centerSmall = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.DKGRAY
+            textSize = 8f
+            typeface = Typeface.MONOSPACE
+            textAlign = Paint.Align.CENTER
+        }
+        val leftText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.BLACK
+            textSize = 8.5f
+            typeface = Typeface.MONOSPACE
+        }
+        val leftBold = Paint(leftText).apply {
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        }
+        val rightBold = Paint(leftBold).apply { textAlign = Paint.Align.RIGHT }
+        val rightText = Paint(leftText).apply { textAlign = Paint.Align.RIGHT }
+        val dashPaint = Paint().apply {
+            color = Color.GRAY
+            strokeWidth = 0.8f
+        }
+
+        var y = 20f
+        val cx = pageWidth / 2f
+        canvas.drawText(shopName.take(26), cx, y, centerBold)
+        y += 12f
+        if (!profile?.mobile.isNullOrBlank()) {
+            canvas.drawText("Ph: ${profile?.mobile}", cx, y, centerSmall)
+            y += 10f
+        }
+        if (!profile?.gstNumber.isNullOrBlank()) {
+            canvas.drawText("GST: ${profile?.gstNumber}", cx, y, centerSmall)
+            y += 10f
+        }
+        val docHeader = if (BillType.fromCode(invoice.billType) == BillType.TAX_INVOICE) {
+            strings.taxInvoiceHeader
+        } else {
+            strings.estimateHeader
+        }
+        canvas.drawText(docHeader.take(30), cx, y, centerBold)
+        y += 8f
+        canvas.drawLine(10f, y, pageWidth - 10f, y, dashPaint)
+        y += 12f
+
+        canvas.drawText("${strings.billNoLabel}: ${invoice.billNumber}", 10f, y, leftText)
+        y += 11f
+        canvas.drawText("${strings.dateLabel}: ${invoice.dateKey}", 10f, y, leftText)
+        y += 11f
+        canvas.drawText("${strings.billedToLabel}: ${invoice.customerName.take(24)}", 10f, y, leftBold)
+        y += 8f
+        canvas.drawLine(10f, y, pageWidth - 10f, y, dashPaint)
+        y += 12f
+
+        invoice.items.forEach { item ->
+            canvas.drawText(item.name.take(28), 10f, y, leftBold)
+            y += 11f
+            val qtyStr = if (item.quantity % 1.0 == 0.0) item.quantity.toLong().toString() else item.quantity.toString()
+            canvas.drawText("  $qtyStr ${item.unit} x ${IndianCurrencyFormatter.formatInr(item.rate)}", 10f, y, leftText)
+            canvas.drawText(IndianCurrencyFormatter.formatInr(item.amount), pageWidth - 10f, y, rightText)
+            y += 13f
+        }
+
+        canvas.drawLine(10f, y, pageWidth - 10f, y, dashPaint)
+        y += 13f
+        canvas.drawText(strings.subtotalLabel, 10f, y, leftText)
+        canvas.drawText(IndianCurrencyFormatter.formatInr(invoice.subtotal), pageWidth - 10f, y, rightText)
+        y += 12f
+        if (invoice.discountAmount > 0.0) {
+            canvas.drawText(strings.discountLabel, 10f, y, leftText)
+            canvas.drawText("-${IndianCurrencyFormatter.formatInr(invoice.discountAmount)}", pageWidth - 10f, y, rightText)
+            y += 12f
+        }
+        if (invoice.gstPercent > 0) {
+            canvas.drawText("GST ${invoice.gstPercent}%", 10f, y, leftText)
+            canvas.drawText(IndianCurrencyFormatter.formatInr(invoice.gstAmount), pageWidth - 10f, y, rightText)
+            y += 12f
+        }
+        y += 2f
+        canvas.drawText(strings.grandTotalLabel, 10f, y, leftBold)
+        canvas.drawText(IndianCurrencyFormatter.formatInr(invoice.grandTotal), pageWidth - 10f, y, rightBold)
+        y += 12f
+
+        val isPaid = com.example.data.model.PaymentStatus.fromCode(invoice.paymentStatus) ==
+            com.example.data.model.PaymentStatus.PAID
+        if (effectiveUpiUri.isNotBlank()) {
+            val qrBitmap = UpiQrUtils.generateQrBitmap(effectiveUpiUri, 200)
+            if (qrBitmap != null) {
+                val qrSize = 96
+                val left = (pageWidth - qrSize) / 2
+                val dest = Rect(left, y.toInt(), left + qrSize, y.toInt() + qrSize)
+                canvas.drawBitmap(qrBitmap, null, dest, null)
+                qrBitmap.recycle()
+                if (isPaid) {
+                    drawPaidStampOverQr(canvas, dest, strings.statusPaid)
+                }
+                y += qrSize + 12f
+                val qrCaption = if (isPaid) {
+                    "${strings.statusPaid} ($effectiveUpiId)"
+                } else {
+                    "Scan & Pay ($effectiveUpiId)"
+                }
+                canvas.drawText(qrCaption, cx, y, centerSmall)
+                y += 12f
+            }
+        }
+
+        canvas.drawText(shopName.take(28), cx, y + 6f, centerSmall)
+        canvas.drawText(strings.waFooter.take(30), cx, y + 17f, centerSmall)
+        pdfDocument.finishPage(page)
+    }
+
+    private fun drawPaidStampOverQr(canvas: Canvas, qrRect: Rect, paidText: String) {
+        val scrimPaint = Paint().apply {
+            color = Color.argb(180, 255, 255, 255)
+        }
+        canvas.drawRect(qrRect, scrimPaint)
+
+        val cx = qrRect.exactCenterX()
+        val cy = qrRect.exactCenterY()
+        val halfW = qrRect.width() * 0.44f
+        val halfH = qrRect.height() * 0.16f
+        val stampRect = RectF(cx - halfW, cy - halfH, cx + halfW, cy + halfH)
+
+        val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#ECFDF5")
+        }
+        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#059669")
+            style = Paint.Style.STROKE
+            strokeWidth = 2.2f
+        }
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#065F46")
+            textSize = qrRect.width() * 0.16f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
+
+        canvas.save()
+        canvas.rotate(-14f, cx, cy)
+        canvas.drawRoundRect(stampRect, 6f, 6f, fillPaint)
+        canvas.drawRoundRect(stampRect, 6f, 6f, borderPaint)
+        val textY = cy - (textPaint.descent() + textPaint.ascent()) / 2f
+        canvas.drawText(paidText, cx, textY, textPaint)
+        canvas.restore()
+    }
+
+    private fun drawWrappedText(
+        canvas: Canvas,
+        text: String,
+        x: Float,
+        y: Float,
+        width: Int,
+        paint: TextPaint
+    ) {
+        val layout = StaticLayout.Builder.obtain(text, 0, text.length, paint, width)
+            .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+            .build()
+        canvas.save()
+        canvas.translate(x, y)
+        layout.draw(canvas)
+        canvas.restore()
+    }
+
+    private fun todayIso(): String =
+        SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+}

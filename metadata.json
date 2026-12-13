@@ -1,0 +1,6 @@
+{
+  "name": "HIP",
+  "description": "Hisab In Pocket — Trilingual Voice-to-Invoice & Instant UPI Quotation Maker for Indian shopkeepers, textile workshops, mechanics, and local traders.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

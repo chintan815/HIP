@@ -1,0 +1,612 @@
+package com.example.ui.screens
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.AddCircleOutline
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import com.example.data.localization.HipStrings
+import com.example.data.model.BillType
+import com.example.data.model.Invoice
+import com.example.data.model.PaymentStatus
+import com.example.data.model.PdfFormat
+import com.example.data.model.UserProfile
+import com.example.ui.components.DynamicUpiQrCard
+import com.example.ui.theme.AmberProContainer
+import com.example.ui.theme.AmountDisplayStyle
+import com.example.ui.theme.AmountMediumStyle
+import com.example.ui.theme.AmountSmallStyle
+import com.example.ui.theme.BorderHairline
+import com.example.ui.theme.EmeraldAction
+import com.example.ui.theme.EmeraldContainer
+import com.example.ui.theme.OnAmberProContainer
+import com.example.ui.theme.OnEmeraldContainer
+import com.example.ui.theme.RoyalBluePrimary
+import com.example.util.IndianCurrencyFormatter
+import com.example.util.IndianNumberToWords
+import com.example.util.InvoiceShareUtils
+import com.example.util.UpiQrUtils
+
+@Composable
+fun InvoicePreviewScreen(
+    invoice: Invoice,
+    profile: UserProfile?,
+    strings: HipStrings,
+    pdfFormat: PdfFormat,
+    onSelectPdfFormat: (PdfFormat) -> Unit,
+    onTogglePaid: () -> Unit,
+    onShowMessage: (String) -> Unit,
+    onBack: () -> Unit,
+    onCreateNewBill: () -> Unit
+) {
+    val context = LocalContext.current
+    val isPaid = PaymentStatus.fromCode(invoice.paymentStatus) == PaymentStatus.PAID
+    val isTaxInvoice = BillType.fromCode(invoice.billType) == BillType.TAX_INVOICE
+    val shopName = InvoiceShareUtils.resolveShopName(invoice, profile)
+    val effectiveUpiId = invoice.shopUpiId.trim().takeIf { it.contains("@") }
+        ?: profile?.upiId?.trim().takeIf { it?.contains("@") == true }.orEmpty()
+    val effectiveUpiUri = if (effectiveUpiId.contains("@")) {
+        UpiQrUtils.buildDynamicUpiUri(
+            upiId = effectiveUpiId,
+            shopName = shopName,
+            amount = invoice.grandTotal,
+            billNumber = invoice.billNumber
+        )
+    } else {
+        invoice.upiUri
+    }
+
+    BackHandler(onBack = onBack)
+
+    Box(
+        modifier = Modifier.fillMaxSize(),
+        contentAlignment = Alignment.TopCenter
+    ) {
+        Column(
+            modifier = Modifier
+                .widthIn(max = 680.dp)
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            // Sub-screen navigation row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(
+                    onClick = onBack,
+                    modifier = Modifier.testTag("preview_back_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = strings.backBtn,
+                        tint = RoyalBluePrimary
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = strings.backBtn,
+                        color = RoyalBluePrimary,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                // Payment Status Quick Toggle Pill
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = if (isPaid) EmeraldContainer else AmberProContainer,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .clickable(onClick = onTogglePaid)
+                        .testTag("toggle_payment_status_pill")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = if (isPaid) Icons.Filled.CheckCircle else Icons.Filled.Schedule,
+                            contentDescription = null,
+                            tint = if (isPaid) OnEmeraldContainer else OnAmberProContainer,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (isPaid) strings.statusPaid else strings.statusPending,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (isPaid) OnEmeraldContainer else OnAmberProContainer,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+
+            // Branded Receipt Card
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                border = BorderStroke(1.dp, BorderHairline),
+                elevation = CardDefaults.cardElevation(defaultElevation = 3.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("branded_invoice_card")
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    // Shop Branding Header
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(RoyalBluePrimary)
+                            .padding(18.dp)
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.Top
+                            ) {
+                                Text(
+                                    text = shopName,
+                                    style = MaterialTheme.typography.headlineSmall,
+                                    color = Color.White,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = Color.White.copy(alpha = 0.18f)
+                                ) {
+                                    Text(
+                                        text = if (isTaxInvoice) strings.taxInvoiceHeader else strings.estimateHeader,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                            if (!profile?.address.isNullOrBlank()) {
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = profile?.address.orEmpty(),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color.White.copy(alpha = 0.85f)
+                                )
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(14.dp)
+                            ) {
+                                if (!profile?.mobile.isNullOrBlank()) {
+                                    Text(
+                                        text = "Ph: ${profile?.mobile}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = Color.White.copy(alpha = 0.9f)
+                                    )
+                                }
+                                if (!profile?.gstNumber.isNullOrBlank()) {
+                                    Text(
+                                        text = "${strings.gstinLabel}: ${profile?.gstNumber}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = Color.White.copy(alpha = 0.9f)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Customer + Bill Meta
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = strings.billedToLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = invoice.customerName,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                            Column(horizontalAlignment = Alignment.End) {
+                                Text(
+                                    text = "${strings.billNoLabel}: ${invoice.billNumber}",
+                                    style = AmountSmallStyle,
+                                    color = RoyalBluePrimary
+                                )
+                                Text(
+                                    text = "${strings.dateLabel}: ${invoice.dateKey}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        HorizontalDivider(color = BorderHairline)
+
+                        // Itemized Table Header
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                            ) {
+                                Text(
+                                    text = strings.itemNameLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.weight(1.8f)
+                                )
+                                Text(
+                                    text = strings.qtyLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    textAlign = TextAlign.End,
+                                    modifier = Modifier.weight(0.9f)
+                                )
+                                Text(
+                                    text = strings.amountLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    textAlign = TextAlign.End,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+
+                        // Itemized Rows
+                        invoice.items.forEachIndexed { idx, item ->
+                            val qtyStr = if (item.quantity % 1.0 == 0.0) {
+                                item.quantity.toLong().toString()
+                            } else {
+                                item.quantity.toString()
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1.8f)) {
+                                    Text(
+                                        text = "${idx + 1}. ${item.name}",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = "@ ${IndianCurrencyFormatter.formatInr(item.rate)} / ${item.unit}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Text(
+                                    text = "$qtyStr ${item.unit}",
+                                    style = AmountSmallStyle,
+                                    textAlign = TextAlign.End,
+                                    modifier = Modifier.weight(0.9f)
+                                )
+                                Text(
+                                    text = IndianCurrencyFormatter.formatInr(item.amount),
+                                    style = AmountSmallStyle,
+                                    fontWeight = FontWeight.Bold,
+                                    textAlign = TextAlign.End,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            if (idx < invoice.items.lastIndex) {
+                                HorizontalDivider(color = BorderHairline.copy(alpha = 0.6f))
+                            }
+                        }
+
+                        HorizontalDivider(color = BorderHairline)
+
+                        // Totals Section
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            PreviewTotalRow(
+                                label = strings.subtotalLabel,
+                                value = IndianCurrencyFormatter.formatInr(invoice.subtotal)
+                            )
+                            if (invoice.discountAmount > 0.0) {
+                                PreviewTotalRow(
+                                    label = strings.discountLabel,
+                                    value = "-${IndianCurrencyFormatter.formatInr(invoice.discountAmount)}",
+                                    valueColor = EmeraldAction
+                                )
+                            }
+                            if (invoice.gstPercent > 0) {
+                                PreviewTotalRow(
+                                    label = "${strings.gstAmountLabel} (${invoice.gstPercent}%)",
+                                    value = IndianCurrencyFormatter.formatInr(invoice.gstAmount)
+                                )
+                            }
+                            Spacer(Modifier.height(4.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = strings.grandTotalLabel,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = RoyalBluePrimary,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = IndianCurrencyFormatter.formatInr(invoice.grandTotal),
+                                    style = AmountDisplayStyle,
+                                    color = EmeraldAction
+                                )
+                            }
+                        }
+
+                        // Total Amount in Words
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp)) {
+                                Text(
+                                    text = strings.amountInWordsLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = IndianNumberToWords.toRupeesWords(invoice.grandTotal),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontStyle = FontStyle.Italic,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+
+                        // Live Dynamic UPI QR Code with PAID stamp overlay when marked paid
+                        DynamicUpiQrCard(
+                            upiUri = effectiveUpiUri,
+                            upiId = effectiveUpiId,
+                            grandTotal = invoice.grandTotal,
+                            strings = strings,
+                            isPaid = isPaid
+                        )
+                    }
+                }
+            }
+
+            // Dual PDF Format Toggle (A4 Invoice vs 80mm Thermal Receipt)
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                border = BorderStroke(1.dp, BorderHairline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FormatSegmentButton(
+                            label = strings.pdfFormatA4,
+                            selected = pdfFormat == PdfFormat.A4,
+                            onClick = { onSelectPdfFormat(PdfFormat.A4) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("pdf_format_a4_toggle")
+                        )
+                        FormatSegmentButton(
+                            label = strings.pdfFormatThermal,
+                            selected = pdfFormat == PdfFormat.THERMAL_80MM,
+                            onClick = { onSelectPdfFormat(PdfFormat.THERMAL_80MM) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("pdf_format_thermal_toggle")
+                        )
+                    }
+
+                    // One-Click Action 1: Download / Share PDF
+                    Button(
+                        onClick = {
+                            val result = InvoiceShareUtils.generateAndSharePdf(
+                                context = context,
+                                invoice = invoice,
+                                profile = profile,
+                                format = pdfFormat,
+                                strings = strings
+                            )
+                            result.onSuccess {
+                                onShowMessage(strings.pdfReadyMsg)
+                            }.onFailure { err ->
+                                onShowMessage(err.localizedMessage ?: "Failed to generate PDF")
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = RoyalBluePrimary),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(52.dp)
+                            .testTag("download_pdf_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.PictureAsPdf,
+                            contentDescription = null,
+                            tint = Color.White
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "${strings.downloadPdfBtn} (${if (pdfFormat == PdfFormat.A4) "A4" else "80mm"})",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    // One-Click Action 2: Share on WhatsApp (Branded Payment QR Card + Bill Text + UPI Link)
+                    Button(
+                        onClick = {
+                            InvoiceShareUtils.shareInvoiceOnWhatsApp(context, invoice, profile, strings)
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = EmeraldAction),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(52.dp)
+                            .testTag("share_whatsapp_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Share,
+                            contentDescription = null,
+                            tint = Color.White
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = strings.shareWhatsappBtn,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    // Create New Bill Button
+                    OutlinedButton(
+                        onClick = onCreateNewBill,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, BorderHairline),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("create_new_bill_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.AddCircleOutline,
+                            contentDescription = null,
+                            tint = RoyalBluePrimary
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = strings.newBillBtn,
+                            color = RoyalBluePrimary,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+        }
+    }
+}
+
+@Composable
+private fun FormatSegmentButton(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = if (selected) RoyalBluePrimary else MaterialTheme.colorScheme.surfaceVariant,
+        border = BorderStroke(1.dp, if (selected) RoyalBluePrimary else BorderHairline),
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 10.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = if (selected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                fontWeight = FontWeight.Bold
+            )
+        }
+    }
+}
+
+@Composable
+private fun PreviewTotalRow(
+    label: String,
+    value: String,
+    valueColor: Color = MaterialTheme.colorScheme.onSurface
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Text(
+            text = value,
+            style = AmountMediumStyle,
+            color = valueColor
+        )
+    }
+}
