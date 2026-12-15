@@ -50,6 +50,30 @@ enum class PdfFormat {
     THERMAL_80MM
 }
 
+enum class AutoReminderChannel(val code: String) {
+    WHATSAPP("WHATSAPP"),
+    SMS("SMS");
+
+    companion object {
+        fun fromCode(raw: String?): AutoReminderChannel =
+            entries.firstOrNull { it.code.equals(raw, ignoreCase = true) } ?: WHATSAPP
+    }
+}
+
+enum class WhatsAppAppPreference(
+    val code: String,
+    val packageName: String?
+) {
+    ASK("ASK", null),
+    WHATSAPP("WHATSAPP", "com.whatsapp"),
+    WHATSAPP_BUSINESS("WHATSAPP_BUSINESS", "com.whatsapp.w4b");
+
+    companion object {
+        fun fromCode(raw: String?): WhatsAppAppPreference =
+            entries.firstOrNull { it.code.equals(raw, ignoreCase = true) } ?: ASK
+    }
+}
+
 @Keep
 @IgnoreExtraProperties
 data class UserProfile(
@@ -63,6 +87,10 @@ data class UserProfile(
     val upiId: String = "",
     val defaultBillType: String = BillType.ESTIMATE.code,
     val preferredLanguage: String = AppLanguage.EN.code,
+    val reminderIntervalDays: Int = 7,
+    val autoReminderEnabled: Boolean = true,
+    val autoReminderChannel: String = AutoReminderChannel.WHATSAPP.code,
+    val whatsappApp: String = WhatsAppAppPreference.ASK.code,
     val proEnabled: Boolean = false,
     val proPlanId: String = "",
     val proPaymentId: String = "",
@@ -70,11 +98,25 @@ data class UserProfile(
     val lastInvoiceSeq: Long = 0L,
     val dailyBillDateKey: String = "",
     val dailyBillsCreated: Long = 0L,
+    val monthlyBillMonthKey: String = "",
+    val monthlyBillsCreated: Long = 0L,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 ) {
     val isSetupComplete: Boolean
         get() = shopName.isNotBlank() && upiId.isNotBlank()
+
+    val hasGstNumber: Boolean
+        get() = gstNumber.trim().isNotBlank()
+
+    val effectiveReminderDays: Int
+        get() = reminderIntervalDays.coerceIn(1, 3650)
+
+    val effectiveAutoReminderChannel: AutoReminderChannel
+        get() = AutoReminderChannel.fromCode(autoReminderChannel)
+
+    val effectiveWhatsAppApp: WhatsAppAppPreference
+        get() = WhatsAppAppPreference.fromCode(whatsappApp)
 }
 
 @Keep
@@ -89,12 +131,26 @@ data class InvoiceItem(
 
 @Keep
 @IgnoreExtraProperties
+data class ShopProduct(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val name: String = "",
+    val rate: Double = 0.0,
+    val unit: String = "pcs",
+    val imageBase64: String = "",
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
 data class Invoice(
     @DocumentId val id: String = "",
     val userId: String = "",
     val billNumber: String = "",
     val billType: String = BillType.ESTIMATE.code,
     val customerName: String = "",
+    val customerPhone: String = "",
     val shopName: String = "",
     val shopUpiId: String = "",
     val items: List<InvoiceItem> = emptyList(),
@@ -107,6 +163,7 @@ data class Invoice(
     val dateKey: String = "",
     val monthKey: String = "",
     val paymentStatus: String = PaymentStatus.PENDING.code,
+    val lastReminderDateKey: String = "",
     val notes: String = "",
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
@@ -139,6 +196,7 @@ data class DraftLineItem(
 
 data class BillDraft(
     val customerName: String = "",
+    val customerPhone: String = "",
     val billType: BillType = BillType.ESTIMATE,
     val items: List<DraftLineItem> = listOf(DraftLineItem()),
     val gstPercent: Int = 0,

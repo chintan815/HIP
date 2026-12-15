@@ -60,6 +60,9 @@ import com.example.data.firebase.onGoogleSignInClicked
 import com.example.data.localization.HipLocalization
 import com.example.data.model.AppLanguage
 import com.example.ui.components.LanguageSwitcherPill
+import com.example.ui.components.LegalPolicyFooterLinks
+import com.example.ui.components.LegalPolicyModal
+import com.example.ui.components.LegalPolicyPage
 import com.example.ui.theme.BorderHairline
 import com.example.ui.theme.CanvasBackground
 import com.example.ui.theme.EmeraldAction
@@ -82,6 +85,16 @@ fun AuthScreen(
 
     var isLoading by remember { mutableStateOf(false) }
     var authError by remember { mutableStateOf<String?>(null) }
+    var activeLegalPage by remember { mutableStateOf<LegalPolicyPage?>(null) }
+
+    if (activeLegalPage != null) {
+        LegalPolicyModal(
+            initialPage = activeLegalPage!!,
+            strings = strings,
+            activeLanguage = activeLanguage,
+            onDismiss = { activeLegalPage = null }
+        )
+    }
 
     // Silent auto sign-in for returning authorized users
     LaunchedEffect(Unit) {
@@ -290,6 +303,13 @@ fun AuthScreen(
                     )
                 }
             }
+
+            Spacer(Modifier.height(16.dp))
+
+            LegalPolicyFooterLinks(
+                strings = strings,
+                onOpenPage = { activeLegalPage = it }
+            )
 
             Spacer(Modifier.height(20.dp))
         }

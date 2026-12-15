@@ -43,6 +43,24 @@
           "enum": ["EN", "GU", "HI"],
           "description": "Selected trilingual UI language (English, Gujarati, or Hindi)."
         },
+        "reminderIntervalDays": {
+          "type": "integer",
+          "description": "Customizable number of days after which a pending bill is flagged for payment reminder (e.g. 7, 15, 30, 180)."
+        },
+        "autoReminderEnabled": {
+          "type": "boolean",
+          "description": "Whether automatic scheduled payment reminders are enabled for pending bills."
+        },
+        "autoReminderChannel": {
+          "type": "string",
+          "enum": ["WHATSAPP", "SMS"],
+          "description": "Preferred messaging channel (WhatsApp QR or Text/SMS) for automatic payment reminders."
+        },
+        "whatsappApp": {
+          "type": "string",
+          "enum": ["ASK", "WHATSAPP", "WHATSAPP_BUSINESS"],
+          "description": "Which WhatsApp app (WhatsApp, WhatsApp Business, or Ask Each Time) is linked to the shop mobile number for sending reminders and bills."
+        },
         "proEnabled": {
           "type": "boolean",
           "description": "Whether HIP Pro unlimited invoicing is enabled for this account."
@@ -70,7 +88,15 @@
         },
         "dailyBillsCreated": {
           "type": "integer",
-          "description": "Monotonic count of bills created on dailyBillDateKey; never decremented when a bill is deleted."
+          "description": "Legacy monotonic count of bills created on dailyBillDateKey."
+        },
+        "monthlyBillMonthKey": {
+          "type": "string",
+          "description": "Local YYYY-MM month string for the persistent monthly free bill creation quota."
+        },
+        "monthlyBillsCreated": {
+          "type": "integer",
+          "description": "Monotonic count of bills created in monthlyBillMonthKey; never decremented when a bill is deleted."
         },
         "createdAt": {
           "type": "string",
@@ -120,6 +146,10 @@
         "customerName": {
           "type": "string",
           "description": "Customer or party name on the bill."
+        },
+        "customerPhone": {
+          "type": "string",
+          "description": "Optional customer mobile/WhatsApp number for direct bill sharing and payment reminders."
         },
         "shopName": {
           "type": "string",
@@ -171,6 +201,10 @@
           "enum": ["PENDING", "PAID"],
           "description": "Payment collection status."
         },
+        "lastReminderDateKey": {
+          "type": "string",
+          "description": "Optional YYYY-MM-DD date when the last payment reminder was sent for this pending bill."
+        },
         "notes": {
           "type": "string",
           "description": "Optional voice transcript or remark attached to the bill."
@@ -207,6 +241,52 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "ShopProduct": {
+      "title": "ShopProduct",
+      "description": "Shop catalog product with saved default rate, unit, and optional compressed thumbnail image for automatic voice billing rate fill.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated Firebase UID owning this catalog product."
+        },
+        "name": {
+          "type": "string",
+          "description": "Product or service display name (1-80 characters)."
+        },
+        "rate": {
+          "type": "number",
+          "description": "Default unit rate in INR (> 0)."
+        },
+        "unit": {
+          "type": "string",
+          "description": "Unit of measure (e.g. pcs, meter, kg, box, set)."
+        },
+        "imageBase64": {
+          "type": "string",
+          "description": "Optional compact Base64 JPEG thumbnail (<= 120,000 chars) for product display."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the product was added."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the product was last updated."
+        }
+      },
+      "required": [
+        "userId",
+        "name",
+        "rate",
+        "unit",
+        "imageBase64",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -214,13 +294,19 @@
       "schema": {
         "$ref": "#/entities/UserProfile"
       },
-      "description": "Per-user shop profile, language preference, billing defaults, and Pro status."
+      "description": "Per-user shop profile, language preference, billing defaults, monthly quota, and Pro status."
     },
     "/users/{userId}/invoices/{invoiceId}": {
       "schema": {
         "$ref": "#/entities/Invoice"
       },
       "description": "Per-user cloud-backed invoice ledger and sales history."
+    },
+    "/users/{userId}/products/{productId}": {
+      "schema": {
+        "$ref": "#/entities/ShopProduct"
+      },
+      "description": "Per-user shop product catalog with saved rates, units, and optional product photos."
     }
   }
 }

@@ -22,10 +22,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AddCircleOutline
-import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Sms
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -38,6 +41,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -55,6 +62,7 @@ import com.example.data.model.PaymentStatus
 import com.example.data.model.PdfFormat
 import com.example.data.model.UserProfile
 import com.example.ui.components.DynamicUpiQrCard
+import com.example.ui.theme.AmberPro
 import com.example.ui.theme.AmberProContainer
 import com.example.ui.theme.AmountDisplayStyle
 import com.example.ui.theme.AmountMediumStyle
@@ -62,8 +70,10 @@ import com.example.ui.theme.AmountSmallStyle
 import com.example.ui.theme.BorderHairline
 import com.example.ui.theme.EmeraldAction
 import com.example.ui.theme.EmeraldContainer
+import com.example.ui.theme.ErrorContainerLight
 import com.example.ui.theme.OnAmberProContainer
 import com.example.ui.theme.OnEmeraldContainer
+import com.example.ui.theme.OnErrorContainerLight
 import com.example.ui.theme.RoyalBluePrimary
 import com.example.util.IndianCurrencyFormatter
 import com.example.util.IndianNumberToWords
@@ -77,7 +87,8 @@ fun InvoicePreviewScreen(
     strings: HipStrings,
     pdfFormat: PdfFormat,
     onSelectPdfFormat: (PdfFormat) -> Unit,
-    onTogglePaid: () -> Unit,
+    onMarkPaid: () -> Unit,
+    onReminderSent: () -> Unit,
     onShowMessage: (String) -> Unit,
     onBack: () -> Unit,
     onCreateNewBill: () -> Unit
@@ -97,6 +108,35 @@ fun InvoicePreviewScreen(
         )
     } else {
         invoice.upiUri
+    }
+    val reminderIntervalDays = profile?.effectiveReminderDays ?: 7
+    val pendingDays = remember(invoice.dateKey) { InvoiceShareUtils.daysSinceDateKey(invoice.dateKey) }
+    val reminderDue = !isPaid && InvoiceShareUtils.isReminderDue(invoice, reminderIntervalDays)
+    val remindedToday = !isPaid && InvoiceShareUtils.wasRemindedToday(invoice)
+    var showMarkPaidDialog by remember { mutableStateOf(false) }
+
+    if (showMarkPaidDialog && !isPaid) {
+        AlertDialog(
+            onDismissRequest = { showMarkPaidDialog = false },
+            title = { Text(strings.confirmMarkPaidTitle, fontWeight = FontWeight.Bold) },
+            text = { Text(strings.confirmMarkPaidBody) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showMarkPaidDialog = false
+                        onMarkPaid()
+                    },
+                    modifier = Modifier.testTag("confirm_mark_paid_button")
+                ) {
+                    Text(strings.markPaidBtn, color = EmeraldAction, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showMarkPaidDialog = false }) {
+                    Text(strings.cancelBtn)
+                }
+            }
+        )
     }
 
     BackHandler(onBack = onBack)
@@ -136,32 +176,61 @@ fun InvoicePreviewScreen(
                     )
                 }
 
-                // Payment Status Quick Toggle Pill
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = if (isPaid) EmeraldContainer else AmberProContainer,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(50))
-                        .clickable(onClick = onTogglePaid)
-                        .testTag("toggle_payment_status_pill")
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                // Payment Status Pill — Once PAID, permanently locked (cannot be reverted to Pending)
+                if (isPaid) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = EmeraldContainer,
+                        border = BorderStroke(1.dp, EmeraldAction.copy(alpha = 0.45f)),
+                        modifier = Modifier.testTag("payment_status_paid_locked_pill")
                     ) {
-                        Icon(
-                            imageVector = if (isPaid) Icons.Filled.CheckCircle else Icons.Filled.Schedule,
-                            contentDescription = null,
-                            tint = if (isPaid) OnEmeraldContainer else OnAmberProContainer,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = if (isPaid) strings.statusPaid else strings.statusPending,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = if (isPaid) OnEmeraldContainer else OnAmberProContainer,
-                            fontWeight = FontWeight.Bold
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Lock,
+                                contentDescription = strings.paidLockedLabel,
+                                tint = OnEmeraldContainer,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = strings.paidLockedLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = OnEmeraldContainer,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                } else {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = AmberProContainer,
+                        border = BorderStroke(1.dp, AmberPro.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .clickable { showMarkPaidDialog = true }
+                            .testTag("mark_paid_status_pill")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Schedule,
+                                contentDescription = strings.markPaidBtn,
+                                tint = OnAmberProContainer,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "${strings.statusPending} • ${strings.markPaidBtn}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = OnAmberProContainer,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
                 }
             }
@@ -263,6 +332,13 @@ fun InvoicePreviewScreen(
                                     style = MaterialTheme.typography.titleMedium,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
+                                if (invoice.customerPhone.isNotBlank()) {
+                                    Text(
+                                        text = "Ph: ${invoice.customerPhone}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
                             }
                             Column(horizontalAlignment = Alignment.End) {
                                 Text(
@@ -429,6 +505,165 @@ fun InvoicePreviewScreen(
                             strings = strings,
                             isPaid = isPaid
                         )
+                    }
+                }
+            }
+
+            // Pending Payment Reminder Card (WhatsApp QR Reminder + Text/SMS Reminder)
+            if (!isPaid) {
+                Card(
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (reminderDue) ErrorContainerLight.copy(alpha = 0.45f) else AmberProContainer.copy(alpha = 0.55f)
+                    ),
+                    border = BorderStroke(
+                        1.dp,
+                        if (reminderDue) OnErrorContainerLight.copy(alpha = 0.35f) else AmberPro.copy(alpha = 0.45f)
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("pending_payment_reminder_card")
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.NotificationsActive,
+                                    contentDescription = null,
+                                    tint = if (reminderDue) OnErrorContainerLight else OnAmberProContainer,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Text(
+                                    text = strings.pendingReminderTitle,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = if (reminderDue) OnErrorContainerLight else OnAmberProContainer,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (remindedToday) {
+                                    Surface(
+                                        shape = RoundedCornerShape(50),
+                                        color = EmeraldContainer
+                                    ) {
+                                        Text(
+                                            text = strings.reminderSentTodayBadge,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = OnEmeraldContainer,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = if (reminderDue) OnErrorContainerLight else OnAmberProContainer
+                                ) {
+                                    Text(
+                                        text = if (reminderDue) {
+                                            String.format(strings.reminderDueBadge, pendingDays)
+                                        } else {
+                                            String.format(strings.reminderPendingDaysLabel, pendingDays)
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    InvoiceShareUtils.sendPendingReminderViaWhatsApp(
+                                        context = context,
+                                        invoice = invoice,
+                                        profile = profile,
+                                        strings = strings
+                                    )
+                                    onReminderSent()
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = EmeraldAction),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("preview_whatsapp_reminder_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Share,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = strings.sendWhatsappReminderBtn,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1
+                                )
+                            }
+
+                            OutlinedButton(
+                                onClick = {
+                                    val opened = InvoiceShareUtils.sendPendingReminderViaSms(
+                                        context = context,
+                                        invoice = invoice,
+                                        profile = profile,
+                                        strings = strings
+                                    )
+                                    if (opened) {
+                                        onReminderSent()
+                                    } else {
+                                        onShowMessage(strings.smsAppMissingMsg)
+                                    }
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, RoyalBluePrimary.copy(alpha = 0.6f)),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("preview_sms_reminder_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Sms,
+                                    contentDescription = null,
+                                    tint = RoyalBluePrimary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = strings.sendSmsReminderBtn,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = RoyalBluePrimary,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1
+                                )
+                            }
+                        }
                     }
                 }
             }

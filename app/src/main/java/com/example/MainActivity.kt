@@ -1,5 +1,6 @@
 package com.example
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -37,6 +38,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -57,8 +59,11 @@ import com.example.data.firebase.configureAppCheck
 import com.example.data.firebase.signOutFromHip
 import com.example.data.localization.HipLocalization
 import com.example.data.model.AppLanguage
+import com.example.data.model.AutoReminderChannel
+import com.example.data.model.WhatsAppAppPreference
 import com.example.data.payment.RazorpayCheckoutEvent
 import com.example.data.payment.RazorpaySubscriptionManager
+import com.example.ui.components.AutoReminderQueueDialog
 import com.example.ui.components.HipProUpgradeModal
 import com.example.ui.components.HipTopBar
 import com.example.ui.screens.AuthScreen
@@ -66,6 +71,7 @@ import com.example.ui.screens.BusinessProfileScreen
 import com.example.ui.screens.CreateBillScreen
 import com.example.ui.screens.HistoryScreen
 import com.example.ui.screens.InvoicePreviewScreen
+import com.example.ui.screens.ShopProductsScreen
 import com.example.ui.theme.CanvasBackground
 import com.example.ui.theme.HipTheme
 import com.example.ui.theme.RoyalBlueContainer
@@ -73,6 +79,8 @@ import com.example.ui.theme.RoyalBluePrimary
 import com.example.ui.viewmodel.CloudDataState
 import com.example.ui.viewmodel.HipTab
 import com.example.ui.viewmodel.HipViewModel
+import com.example.util.InvoiceShareUtils
+import com.example.util.PaymentReminderScheduler
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
@@ -80,11 +88,17 @@ import com.razorpay.PaymentData
 import com.razorpay.PaymentResultWithDataListener
 
 class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
+
+    private var openAutoRemindersSignal by mutableIntStateOf(0)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         // STEP 1: Configure Firebase App Check with launch intent BEFORE UI, ViewModels, or Firebase calls
         configureAppCheck(this, intent)
+
+        if (intent?.getBooleanExtra(PaymentReminderScheduler.EXTRA_OPEN_AUTO_REMINDERS, false) == true) {
+            openAutoRemindersSignal += 1
+        }
 
         enableEdgeToEdge()
 
@@ -94,9 +108,17 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
                     modifier = Modifier.fillMaxSize(),
                     color = CanvasBackground
                 ) {
-                    HipAppRoot()
+                    HipAppRoot(openAutoRemindersSignal = openAutoRemindersSignal)
                 }
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(PaymentReminderScheduler.EXTRA_OPEN_AUTO_REMINDERS, false)) {
+            openAutoRemindersSignal += 1
         }
     }
 
@@ -110,7 +132,7 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
 }
 
 @Composable
-private fun HipAppRoot() {
+private fun HipAppRoot(openAutoRemindersSignal: Int) {
     var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
     var preAuthLanguage by remember { mutableStateOf(AppLanguage.EN) }
 
@@ -137,7 +159,8 @@ private fun HipAppRoot() {
                 currentUserId = uid,
                 userDisplayName = userDisplayName,
                 userEmail = userEmail,
-                initialLanguage = preAuthLanguage
+                initialLanguage = preAuthLanguage,
+                openAutoRemindersSignal = openAutoRemindersSignal
             )
         }
     }
@@ -148,7 +171,8 @@ private fun AuthenticatedHipShell(
     currentUserId: String,
     userDisplayName: String?,
     userEmail: String?,
-    initialLanguage: AppLanguage
+    initialLanguage: AppLanguage,
+    openAutoRemindersSignal: Int
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -173,11 +197,17 @@ private fun AuthenticatedHipShell(
     val invoicesState by viewModel.invoicesState.collectAsStateWithLifecycle()
     val filteredInvoices by viewModel.filteredInvoices.collectAsStateWithLifecycle()
     val salesSummary by viewModel.salesSummary.collectAsStateWithLifecycle()
-    val todayQuotaUsed by viewModel.todayQuotaUsed.collectAsStateWithLifecycle()
+    val monthlyQuotaUsed by viewModel.monthlyQuotaUsed.collectAsStateWithLifecycle()
+    val productsState by viewModel.productsState.collectAsStateWithLifecycle()
+    val filteredProducts by viewModel.filteredProducts.collectAsStateWithLifecycle()
+    val productSearchQuery by viewModel.productSearchQuery.collectAsStateWithLifecycle()
+    val isSavingProduct by viewModel.isSavingProduct.collectAsStateWithLifecycle()
+    val showProductsPage by viewModel.showProductsPage.collectAsStateWithLifecycle()
     val billDraft by viewModel.billDraft.collectAsStateWithLifecycle()
     val draftResetVersion by viewModel.draftResetVersion.collectAsStateWithLifecycle()
     val orderInputText by viewModel.orderInputText.collectAsStateWithLifecycle()
     val aiParseState by viewModel.aiParseState.collectAsStateWithLifecycle()
+    val autoCorrectEnabled by viewModel.autoCorrectEnabled.collectAsStateWithLifecycle()
     val isSavingBill by viewModel.isSavingBill.collectAsStateWithLifecycle()
     val isSavingProfile by viewModel.isSavingProfile.collectAsStateWithLifecycle()
     val previewInvoice by viewModel.previewInvoice.collectAsStateWithLifecycle()
@@ -185,10 +215,38 @@ private fun AuthenticatedHipShell(
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val proModalState by viewModel.proModalState.collectAsStateWithLifecycle()
     val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
+    val dueAutoReminders by viewModel.dueAutoReminders.collectAsStateWithLifecycle()
+    val showAutoReminderDialog by viewModel.showAutoReminderDialog.collectAsStateWithLifecycle()
 
     val strings = remember(activeLanguage) { HipLocalization.forLanguage(activeLanguage) }
     val profile = (profileState as? CloudDataState.Success)?.data
     val proEnabled = profile?.proEnabled == true
+    val savedProducts = (productsState as? CloudDataState.Success)?.data.orEmpty()
+
+    // Keep background auto-reminder scheduler synchronized with latest profile & pending invoices
+    LaunchedEffect(profile, invoicesState) {
+        val invoices = (invoicesState as? CloudDataState.Success)?.data ?: return@LaunchedEffect
+        PaymentReminderScheduler.syncAndSchedule(
+            context = context,
+            profile = profile,
+            invoices = invoices
+        )
+    }
+
+    // Open due-reminder dispatch popup when user taps a scheduled auto-reminder notification
+    var handledAutoSignal by remember { mutableIntStateOf(0) }
+    LaunchedEffect(openAutoRemindersSignal, dueAutoReminders, invoicesState) {
+        if (openAutoRemindersSignal > handledAutoSignal) {
+            if (dueAutoReminders.isNotEmpty()) {
+                handledAutoSignal = openAutoRemindersSignal
+                viewModel.selectTab(HipTab.HISTORY)
+                viewModel.openAutoReminderDialog()
+            } else if (invoicesState is CloudDataState.Success) {
+                handledAutoSignal = openAutoRemindersSignal
+                viewModel.selectTab(HipTab.HISTORY)
+            }
+        }
+    }
 
     val snackbarHostState = remember { SnackbarHostState() }
     LaunchedEffect(snackbarMessage) {
@@ -217,9 +275,66 @@ private fun AuthenticatedHipShell(
         }
     }
 
+    if (showAutoReminderDialog && dueAutoReminders.isNotEmpty()) {
+        AutoReminderQueueDialog(
+            strings = strings,
+            dueInvoices = dueAutoReminders,
+            reminderIntervalDays = profile?.effectiveReminderDays ?: 7,
+            preferredChannel = profile?.effectiveAutoReminderChannel ?: AutoReminderChannel.WHATSAPP,
+            ownerMobile = profile?.mobile.orEmpty(),
+            selectedWhatsAppApp = profile?.effectiveWhatsAppApp ?: WhatsAppAppPreference.ASK,
+            onSelectWhatsAppApp = { pref ->
+                viewModel.updateShopWhatsAppApp(pref)
+            },
+            onSendWhatsApp = { dueInvoice ->
+                InvoiceShareUtils.sendPendingReminderViaWhatsApp(
+                    context = context,
+                    invoice = dueInvoice,
+                    profile = profile,
+                    strings = strings
+                )
+                viewModel.markReminderSent(dueInvoice)
+            },
+            onSendSms = { dueInvoice ->
+                val opened = InvoiceShareUtils.sendPendingReminderViaSms(
+                    context = context,
+                    invoice = dueInvoice,
+                    profile = profile,
+                    strings = strings
+                )
+                if (opened) {
+                    viewModel.markReminderSent(dueInvoice)
+                } else {
+                    viewModel.showMessage(strings.smsAppMissingMsg)
+                }
+            },
+            onSendOwnerWhatsApp = {
+                InvoiceShareUtils.sendOwnerDueSummaryViaWhatsApp(
+                    context = context,
+                    dueInvoices = dueAutoReminders,
+                    profile = profile,
+                    strings = strings
+                )
+            },
+            onSendOwnerSms = {
+                val opened = InvoiceShareUtils.sendOwnerDueSummaryViaSms(
+                    context = context,
+                    dueInvoices = dueAutoReminders,
+                    profile = profile,
+                    strings = strings
+                )
+                if (!opened) {
+                    viewModel.showMessage(strings.smsAppMissingMsg)
+                }
+            },
+            onDismiss = { viewModel.dismissAutoReminderDialog() }
+        )
+    }
+
     if (proModalState.visible) {
         HipProUpgradeModal(
             strings = strings,
+            activeLanguage = activeLanguage,
             userId = currentUserId,
             userDisplayName = userDisplayName,
             userEmail = userEmail,
@@ -229,7 +344,7 @@ private fun AuthenticatedHipShell(
             proPlanId = profile?.proPlanId.orEmpty(),
             proPaymentId = profile?.proPaymentId.orEmpty(),
             proValidUntilKey = profile?.proValidUntilKey.orEmpty(),
-            todayBillCount = todayQuotaUsed,
+            monthlyBillCount = monthlyQuotaUsed,
             limitTriggered = proModalState.limitTriggered,
             onShowMessage = { msg ->
                 viewModel.showMessage(msg)
@@ -328,7 +443,8 @@ private fun AuthenticatedHipShell(
                             strings = strings,
                             pdfFormat = pdfFormat,
                             onSelectPdfFormat = { viewModel.setPdfFormat(it) },
-                            onTogglePaid = { viewModel.togglePaymentStatus(activePreview) },
+                            onMarkPaid = { viewModel.markInvoiceAsPaid(activePreview) },
+                            onReminderSent = { viewModel.markReminderSent(activePreview) },
                             onShowMessage = { viewModel.showMessage(it) },
                             onBack = { viewModel.closeInvoicePreview(startFreshBill = false) },
                             onCreateNewBill = { viewModel.closeInvoicePreview(startFreshBill = true) }
@@ -343,18 +459,26 @@ private fun AuthenticatedHipShell(
                                 draftResetVersion = draftResetVersion,
                                 orderInputText = orderInputText,
                                 aiParseState = aiParseState,
+                                autoCorrectEnabled = autoCorrectEnabled,
                                 isSavingBill = isSavingBill,
-                                todayBillCount = todayQuotaUsed,
+                                monthlyBillCount = monthlyQuotaUsed,
+                                catalogProducts = savedProducts,
                                 onOpenProfileSetup = { viewModel.selectTab(HipTab.PROFILE) },
                                 onOpenProModal = { viewModel.openProModal(limitTriggered = false) },
+                                onToggleAutoCorrect = { viewModel.toggleAutoCorrect() },
                                 onOrderInputChanged = { viewModel.updateOrderInputText(it) },
                                 onParseWithAi = { viewModel.parseOrderWithAi(it) },
                                 onParseAudioWithAi = { viewModel.parseOrderAudio(it) },
                                 onCustomerNameChanged = { viewModel.updateCustomerName(it) },
+                                onCustomerPhoneChanged = { viewModel.updateCustomerPhone(it) },
                                 onBillTypeChanged = { viewModel.updateBillType(it) },
                                 onGstChanged = { viewModel.updateGstPercent(it) },
                                 onDiscountChanged = { viewModel.updateDiscountText(it) },
                                 onAddItem = { viewModel.addDraftItem() },
+                                onAddCatalogProduct = { prod ->
+                                    viewModel.addCatalogProductToDraft(prod)
+                                    viewModel.showMessage(String.format(strings.catalogAddedToBillMsg, prod.name))
+                                },
                                 onRemoveItem = { viewModel.removeDraftItem(it) },
                                 onUpdateItem = { key, name, qty, unit, rate ->
                                     viewModel.updateDraftItem(key, name, qty, unit, rate)
@@ -372,26 +496,62 @@ private fun AuthenticatedHipShell(
                                 searchQuery = searchQuery,
                                 onSearchQueryChanged = { viewModel.updateSearchQuery(it) },
                                 onInvoiceClick = { viewModel.openInvoicePreview(it) },
-                                onDeleteInvoice = { viewModel.deleteInvoice(it) }
+                                onDeleteInvoice = { viewModel.deleteInvoice(it) },
+                                onReminderSent = { viewModel.markReminderSent(it) },
+                                onOpenAutoReminderQueue = { viewModel.openAutoReminderDialog() },
+                                onShowMessage = { viewModel.showMessage(it) }
                             )
 
-                            HipTab.PROFILE -> BusinessProfileScreen(
-                                strings = strings,
-                                profile = profile,
-                                userEmail = userEmail,
-                                todayBillCount = todayQuotaUsed,
-                                isSaving = isSavingProfile,
-                                onSaveProfile = { shop, owner, mob, addr, gst, upi, type ->
-                                    viewModel.saveBusinessProfile(shop, owner, mob, addr, gst, upi, type)
-                                },
-                                onOpenProModal = { viewModel.openProModal(limitTriggered = false) },
-                                onSignOut = {
-                                    signOutFromHip(
-                                        credentialManager = credentialManager,
-                                        scope = scope
-                                    )
-                                }
-                            )
+                            HipTab.PROFILE -> if (showProductsPage) {
+                                ShopProductsScreen(
+                                    strings = strings,
+                                    productsState = productsState,
+                                    filteredProducts = filteredProducts,
+                                    searchQuery = productSearchQuery,
+                                    isSavingProduct = isSavingProduct,
+                                    onSearchQueryChanged = { viewModel.updateProductSearchQuery(it) },
+                                    onSaveProduct = { id, name, rate, unit, img, onSaved ->
+                                        viewModel.saveProduct(id, name, rate, unit, img, onSaved)
+                                    },
+                                    onDeleteProduct = { viewModel.deleteProduct(it) },
+                                    onShowMessage = { viewModel.showMessage(it) },
+                                    onBack = { viewModel.closeProductsPage() }
+                                )
+                            } else {
+                                BusinessProfileScreen(
+                                    strings = strings,
+                                    activeLanguage = activeLanguage,
+                                    profile = profile,
+                                    userEmail = userEmail,
+                                    monthlyBillCount = monthlyQuotaUsed,
+                                    savedProductCount = savedProducts.size,
+                                    isSaving = isSavingProfile,
+                                    onSaveProfile = { shop, owner, mob, addr, gst, upi, type, reminderDays, autoEnabled, autoChannel, waApp ->
+                                        viewModel.saveBusinessProfile(
+                                            shopName = shop,
+                                            ownerName = owner,
+                                            mobile = mob,
+                                            address = addr,
+                                            gstNumber = gst,
+                                            upiId = upi,
+                                            defaultBillType = type,
+                                            reminderIntervalDays = reminderDays,
+                                            autoReminderEnabled = autoEnabled,
+                                            autoReminderChannel = autoChannel,
+                                            whatsappApp = waApp
+                                        )
+                                    },
+                                    onOpenProductsPage = { viewModel.openProductsPage() },
+                                    onShowMessage = { viewModel.showMessage(it) },
+                                    onOpenProModal = { viewModel.openProModal(limitTriggered = false) },
+                                    onSignOut = {
+                                        signOutFromHip(
+                                            credentialManager = credentialManager,
+                                            scope = scope
+                                        )
+                                    }
+                                )
+                            }
                         }
                     }
                 }

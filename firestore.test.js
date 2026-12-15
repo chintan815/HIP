@@ -31,6 +31,20 @@ function validProfilePayload(uid, timestamp = new Date(Date.now() - 5000)) {
     lastInvoiceSeq: 0,
     dailyBillDateKey: "",
     dailyBillsCreated: 0,
+    monthlyBillMonthKey: "",
+    monthlyBillsCreated: 0,
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  };
+}
+
+function validProductPayload(uid, timestamp = new Date(Date.now() - 5000)) {
+  return {
+    userId: uid,
+    name: "Grey Cotton Kapda",
+    rate: 42.5,
+    unit: "meter",
+    imageBase64: "",
     createdAt: timestamp,
     updatedAt: timestamp,
   };
@@ -39,9 +53,10 @@ function validProfilePayload(uid, timestamp = new Date(Date.now() - 5000)) {
 function validInvoicePayload(uid, timestamp = new Date(Date.now() - 5000)) {
   return {
     userId: uid,
-    billNumber: "HIP-2026-0001",
+    billNumber: "INV-2026-0001",
     billType: "ESTIMATE",
     customerName: "Ramesh Bhai",
+    customerPhone: "9876543210",
     shopName: "Patel Textile House",
     shopUpiId: "pateltextile@okicici",
     items: [
@@ -126,12 +141,40 @@ test("UserProfile: owner create, get, and valid partial updates succeed", async 
   await assertSucceeds(profileRef.set(validProfilePayload(ALICE_UID)));
   await assertSucceeds(profileRef.get());
 
-  // Action 1: Update business profile details
+  // Action 1: Update business profile details & auto-reminder schedule
   await assertSucceeds(
     profileRef.update({
       shopName: "Patel Fabrics & Looms",
       upiId: "patelfabrics@oksbi",
       defaultBillType: "ESTIMATE",
+      reminderIntervalDays: 15,
+      autoReminderEnabled: true,
+      autoReminderChannel: "SMS",
+      whatsappApp: "WHATSAPP_BUSINESS",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Action 2b: Quick-switch shop WhatsApp app preference
+  await assertSucceeds(
+    profileRef.update({
+      whatsappApp: "WHATSAPP",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Reject invalid autoReminderChannel value
+  await assertFails(
+    profileRef.update({
+      autoReminderChannel: "EMAIL",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Reject invalid whatsappApp value
+  await assertFails(
+    profileRef.update({
+      whatsappApp: "TELEGRAM",
       updatedAt: new Date(Date.now() - 1000),
     })
   );
@@ -166,32 +209,32 @@ test("UserProfile: owner create, get, and valid partial updates succeed", async 
     })
   );
 
-  // Action 4: Increment sequence counter & daily bill quota
+  // Action 4: Increment sequence counter & monthly bill quota
   await assertSucceeds(
     profileRef.update({
       lastInvoiceSeq: 1,
-      dailyBillDateKey: "2026-12-10",
-      dailyBillsCreated: 5,
+      monthlyBillMonthKey: "2026-12",
+      monthlyBillsCreated: 10,
       updatedAt: new Date(Date.now() - 1000),
     })
   );
 
-  // Decrementing dailyBillsCreated on the same day must be rejected (anti-delete-cheat)
+  // Decrementing monthlyBillsCreated in the same month must be rejected (anti-delete-cheat)
   await assertFails(
     profileRef.update({
       lastInvoiceSeq: 1,
-      dailyBillDateKey: "2026-12-10",
-      dailyBillsCreated: 4,
+      monthlyBillMonthKey: "2026-12",
+      monthlyBillsCreated: 9,
       updatedAt: new Date(Date.now() - 1000),
     })
   );
 
-  // Starting a fresh count on a new day succeeds
+  // Starting a fresh count in a new month succeeds
   await assertSucceeds(
     profileRef.update({
       lastInvoiceSeq: 2,
-      dailyBillDateKey: "2026-12-11",
-      dailyBillsCreated: 1,
+      monthlyBillMonthKey: "2027-01",
+      monthlyBillsCreated: 1,
       updatedAt: new Date(Date.now() - 1000),
     })
   );
@@ -254,7 +297,15 @@ test("Invoices: owner create, list, status toggle, edit, and delete succeed", as
   await assertSucceeds(invRef.get());
   await assertSucceeds(invoicesCol.orderBy("createdAt", "desc").get());
 
-  // Action 1: Toggle payment status
+  // Action 2: Record lastReminderDateKey while invoice is PENDING (allowed)
+  await assertSucceeds(
+    invRef.update({
+      lastReminderDateKey: "2026-12-14",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Action 1: Mark PENDING invoice as PAID (allowed)
   await assertSucceeds(
     invRef.update({
       paymentStatus: "PAID",
@@ -262,10 +313,19 @@ test("Invoices: owner create, list, status toggle, edit, and delete succeed", as
     })
   );
 
-  // Action 2: Edit invoice details
+  // Irreversible PAID lock: reverting PAID back to PENDING must be rejected
+  await assertFails(
+    invRef.update({
+      paymentStatus: "PENDING",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Action 2: Edit invoice details while keeping PAID status succeeds
   await assertSucceeds(
     invRef.update({
       customerName: "Rameshbhai Patel",
+      customerPhone: "9876500000",
       discountAmount: 200,
       grandTotal: 22060,
       updatedAt: new Date(Date.now() - 1000),
@@ -332,4 +392,83 @@ test("Invoices: rejects invalid slabs, empty items, ghost fields, immutable muta
     })
   );
   await assertFails(bobTargetingAlice.doc("inv_alice").delete());
+});
+
+test("Products: owner CRUD succeeds and invalid payloads or cross-user access are rejected", async () => {
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const aliceProducts = aliceDb.collection("users").doc(ALICE_UID).collection("products");
+
+  // Unauthenticated denied
+  await assertFails(unauthDb.collection("users").doc(ALICE_UID).collection("products").get());
+  await assertFails(
+    unauthDb
+      .collection("users")
+      .doc(ALICE_UID)
+      .collection("products")
+      .doc("prod_1")
+      .set(validProductPayload(ALICE_UID))
+  );
+
+  // Empty list query ordered by name succeeds (matches Kotlin observeProducts)
+  await assertSucceeds(aliceProducts.orderBy("name", "asc").get());
+
+  // Create valid product
+  const prodRef = aliceProducts.doc("prod_001");
+  await assertSucceeds(prodRef.set(validProductPayload(ALICE_UID)));
+  await assertSucceeds(prodRef.get());
+  await assertSucceeds(aliceProducts.orderBy("name", "asc").get());
+
+  // Update product name, rate, unit, and photo
+  await assertSucceeds(
+    prodRef.update({
+      name: "Premium Grey Kapda",
+      rate: 48,
+      unit: "meter",
+      imageBase64: "/9j/4AAQSkZJRgABAQ==",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Reject invalid rate (<= 0), blank name, oversized imageBase64, and ghost 'id' field
+  await assertFails(
+    aliceProducts.doc("bad_rate").set({
+      ...validProductPayload(ALICE_UID),
+      rate: 0,
+    })
+  );
+  await assertFails(
+    aliceProducts.doc("bad_name").set({
+      ...validProductPayload(ALICE_UID),
+      name: "",
+    })
+  );
+  await assertFails(
+    aliceProducts.doc("huge_img").set({
+      ...validProductPayload(ALICE_UID),
+      imageBase64: "A".repeat(120005),
+    })
+  );
+  await assertFails(
+    aliceProducts.doc("ghost_id").set({
+      ...validProductPayload(ALICE_UID),
+      id: "ghost_id",
+    })
+  );
+
+  // Reject cross-user read, list, update, delete
+  const bobTargetingAlice = bobDb.collection("users").doc(ALICE_UID).collection("products");
+  await assertFails(bobTargetingAlice.get());
+  await assertFails(bobTargetingAlice.doc("prod_001").get());
+  await assertFails(
+    bobTargetingAlice.doc("prod_001").update({
+      rate: 1,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertFails(bobTargetingAlice.doc("prod_001").delete());
+
+  // Owner delete succeeds
+  await assertSucceeds(prodRef.delete());
 });

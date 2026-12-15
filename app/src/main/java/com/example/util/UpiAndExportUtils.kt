@@ -22,6 +22,7 @@ import com.example.data.model.BillType
 import com.example.data.model.Invoice
 import com.example.data.model.PdfFormat
 import com.example.data.model.UserProfile
+import com.example.data.model.WhatsAppAppPreference
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
@@ -60,7 +61,7 @@ object UpiQrUtils {
     fun buildProUpiUri(
         upiId: String,
         appName: String = "HIP",
-        amount: Double = 199.0
+        amount: Double = 99.0
     ): String {
         val cleanUpi = upiId.trim()
         if (cleanUpi.isBlank() || !cleanUpi.contains("@")) return ""
@@ -161,6 +162,191 @@ object UpiQrUtils {
 
 object InvoiceShareUtils {
 
+    const val PKG_WHATSAPP = "com.whatsapp"
+    const val PKG_WHATSAPP_BUSINESS = "com.whatsapp.w4b"
+
+    data class InstalledWhatsAppApps(
+        val hasWhatsApp: Boolean,
+        val hasWhatsAppBusiness: Boolean
+    ) {
+        val hasBoth: Boolean get() = hasWhatsApp && hasWhatsAppBusiness
+        val hasAny: Boolean get() = hasWhatsApp || hasWhatsAppBusiness
+    }
+
+    fun detectInstalledWhatsAppApps(context: Context): InstalledWhatsAppApps {
+        val pm = context.packageManager
+        fun isInstalled(pkg: String): Boolean = try {
+            @Suppress("DEPRECATION")
+            pm.getPackageInfo(pkg, 0)
+            true
+        } catch (_: Exception) {
+            false
+        }
+        return InstalledWhatsAppApps(
+            hasWhatsApp = isInstalled(PKG_WHATSAPP),
+            hasWhatsAppBusiness = isInstalled(PKG_WHATSAPP_BUSINESS)
+        )
+    }
+
+    private fun grantUriPermissionForWhatsAppApps(context: Context, uri: Uri) {
+        listOf(PKG_WHATSAPP, PKG_WHATSAPP_BUSINESS).forEach { pkg ->
+            runCatching {
+                context.grantUriPermission(pkg, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
+    }
+
+    /**
+     * Launches a WhatsApp Intent targeting the exact WhatsApp app linked to the shop's mobile
+     * number (WhatsApp vs WhatsApp Business). When preference is ASK and both apps are installed,
+     * displays a clean WhatsApp-only chooser labeled with the shop number so the user never sends
+     * from the wrong personal number.
+     */
+    private fun launchTargetedWhatsAppIntent(
+        context: Context,
+        baseIntent: Intent,
+        profile: UserProfile?,
+        chooserLabel: String
+    ): Boolean {
+        val installed = detectInstalledWhatsAppApps(context)
+        val pref = profile?.effectiveWhatsAppApp ?: WhatsAppAppPreference.ASK
+        val shopMobile = profile?.mobile?.trim().orEmpty()
+        val titledChooser = if (shopMobile.isNotBlank()) {
+            "$chooserLabel ($shopMobile)"
+        } else {
+            chooserLabel
+        }
+
+        fun tryStartForPackage(pkg: String): Boolean = try {
+            context.startActivity(Intent(baseIntent).setPackage(pkg))
+            true
+        } catch (_: Exception) {
+            false
+        }
+
+        when (pref) {
+            WhatsAppAppPreference.WHATSAPP -> {
+                if (tryStartForPackage(PKG_WHATSAPP)) return true
+                if (installed.hasWhatsAppBusiness && tryStartForPackage(PKG_WHATSAPP_BUSINESS)) return true
+            }
+            WhatsAppAppPreference.WHATSAPP_BUSINESS -> {
+                if (tryStartForPackage(PKG_WHATSAPP_BUSINESS)) return true
+                if (installed.hasWhatsApp && tryStartForPackage(PKG_WHATSAPP)) return true
+            }
+            WhatsAppAppPreference.ASK -> {
+                when {
+                    installed.hasBoth -> {
+                        // Focused chooser showing ONLY WhatsApp Business & WhatsApp (plus Dual App clones)
+                        try {
+                            val primaryBiz = Intent(baseIntent).setPackage(PKG_WHATSAPP_BUSINESS)
+                            val secondaryWa = Intent(baseIntent).setPackage(PKG_WHATSAPP)
+                            val chooser = Intent.createChooser(primaryBiz, titledChooser).apply {
+                                putExtra(Intent.EXTRA_INITIAL_INTENTS, arrayOf(secondaryWa))
+                            }
+                            context.startActivity(chooser)
+                            return true
+                        } catch (_: Exception) {
+                            // Fall through to standard chooser
+                        }
+                    }
+                    installed.hasWhatsAppBusiness -> {
+                        if (tryStartForPackage(PKG_WHATSAPP_BUSINESS)) return true
+                    }
+                    installed.hasWhatsApp -> {
+                        if (tryStartForPackage(PKG_WHATSAPP)) return true
+                    }
+                }
+            }
+        }
+
+        // If package visibility didn't report installed state, still try preferred order before system chooser
+        if (pref == WhatsAppAppPreference.WHATSAPP_BUSINESS) {
+            if (tryStartForPackage(PKG_WHATSAPP_BUSINESS)) return true
+            if (tryStartForPackage(PKG_WHATSAPP)) return true
+        } else if (pref == WhatsAppAppPreference.WHATSAPP) {
+            if (tryStartForPackage(PKG_WHATSAPP)) return true
+            if (tryStartForPackage(PKG_WHATSAPP_BUSINESS)) return true
+        }
+
+        return try {
+            context.startActivity(Intent.createChooser(baseIntent, titledChooser))
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun launchDirectWhatsAppTextToPhone(
+        context: Context,
+        cleanWaDigits: String,
+        message: String,
+        profile: UserProfile?,
+        chooserLabel: String
+    ): Boolean {
+        val encoded = URLEncoder.encode(message, "UTF-8")
+        val viewIntent = Intent(
+            Intent.ACTION_VIEW,
+            Uri.parse("https://api.whatsapp.com/send?phone=$cleanWaDigits&text=$encoded")
+        )
+        val installed = detectInstalledWhatsAppApps(context)
+        val pref = profile?.effectiveWhatsAppApp ?: WhatsAppAppPreference.ASK
+        val shopMobile = profile?.mobile?.trim().orEmpty()
+        val titledChooser = if (shopMobile.isNotBlank()) {
+            "$chooserLabel ($shopMobile)"
+        } else {
+            chooserLabel
+        }
+
+        fun tryViewForPackage(pkg: String): Boolean = try {
+            context.startActivity(Intent(viewIntent).setPackage(pkg))
+            true
+        } catch (_: Exception) {
+            false
+        }
+
+        when (pref) {
+            WhatsAppAppPreference.WHATSAPP -> {
+                if (tryViewForPackage(PKG_WHATSAPP)) return true
+                if (installed.hasWhatsAppBusiness && tryViewForPackage(PKG_WHATSAPP_BUSINESS)) return true
+            }
+            WhatsAppAppPreference.WHATSAPP_BUSINESS -> {
+                if (tryViewForPackage(PKG_WHATSAPP_BUSINESS)) return true
+                if (installed.hasWhatsApp && tryViewForPackage(PKG_WHATSAPP)) return true
+            }
+            WhatsAppAppPreference.ASK -> {
+                when {
+                    installed.hasBoth -> {
+                        try {
+                            val primaryBiz = Intent(viewIntent).setPackage(PKG_WHATSAPP_BUSINESS)
+                            val secondaryWa = Intent(viewIntent).setPackage(PKG_WHATSAPP)
+                            val chooser = Intent.createChooser(primaryBiz, titledChooser).apply {
+                                putExtra(Intent.EXTRA_INITIAL_INTENTS, arrayOf(secondaryWa))
+                            }
+                            context.startActivity(chooser)
+                            return true
+                        } catch (_: Exception) {
+                            // Fall through
+                        }
+                    }
+                    installed.hasWhatsAppBusiness -> {
+                        if (tryViewForPackage(PKG_WHATSAPP_BUSINESS)) return true
+                    }
+                    installed.hasWhatsApp -> {
+                        if (tryViewForPackage(PKG_WHATSAPP)) return true
+                    }
+                }
+            }
+        }
+
+        // Fallback to ACTION_SEND with jid so package targeting works even on older WhatsApp builds
+        val sendFallback = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, message)
+            putExtra("jid", "${cleanWaDigits}@s.whatsapp.net")
+        }
+        return launchTargetedWhatsAppIntent(context, sendFallback, profile, chooserLabel)
+    }
+
     fun resolveShopName(invoice: Invoice, profile: UserProfile?): String {
         return profile?.shopName?.trim()?.takeIf { it.isNotBlank() }
             ?: invoice.shopName.trim().takeIf {
@@ -200,6 +386,9 @@ object InvoiceShareUtils {
         sb.append("${strings.waBillNo}: ${invoice.billNumber}\n")
         sb.append("${strings.dateLabel}: ${invoice.dateKey}\n")
         sb.append("${strings.waCustomer}: ${invoice.customerName}\n")
+        if (invoice.customerPhone.isNotBlank()) {
+            sb.append("Ph: ${invoice.customerPhone}\n")
+        }
         sb.append("━━━━━━━━━━━━━━━\n")
         sb.append("*${strings.waItems}:*\n")
         invoice.items.forEachIndexed { index, item ->
@@ -274,7 +463,18 @@ object InvoiceShareUtils {
         }
 
         if (qrFile == null || !qrFile.exists()) {
-            shareOnWhatsApp(context, text)
+            val cleanWaDigits = normalizeIndianWhatsAppDigits(invoice.customerPhone)
+            if (cleanWaDigits.isNotBlank()) {
+                launchDirectWhatsAppTextToPhone(
+                    context = context,
+                    cleanWaDigits = cleanWaDigits,
+                    message = text,
+                    profile = profile,
+                    chooserLabel = strings.shareWhatsappBtn
+                )
+            } else {
+                shareOnWhatsApp(context, text, profile, strings.shareWhatsappBtn)
+            }
             return
         }
 
@@ -283,6 +483,7 @@ object InvoiceShareUtils {
             "${context.packageName}.fileprovider",
             qrFile
         )
+        grantUriPermissionForWhatsAppApps(context, uri)
         val imageIntent = Intent(Intent.ACTION_SEND).apply {
             type = "image/png"
             putExtra(Intent.EXTRA_STREAM, uri)
@@ -291,23 +492,282 @@ object InvoiceShareUtils {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
 
-        // 1. Open standard WhatsApp directly
-        try {
-            context.startActivity(Intent(imageIntent).setPackage("com.whatsapp"))
-            return
-        } catch (_: Exception) {
-            // Try WhatsApp Business next
+        val cleanWaDigits = normalizeIndianWhatsAppDigits(invoice.customerPhone)
+        if (cleanWaDigits.isNotBlank()) {
+            imageIntent.putExtra("jid", "${cleanWaDigits}@s.whatsapp.net")
         }
 
-        // 2. Open WhatsApp Business directly
-        try {
-            context.startActivity(Intent(imageIntent).setPackage("com.whatsapp.w4b"))
-            return
+        launchTargetedWhatsAppIntent(
+            context = context,
+            baseIntent = imageIntent,
+            profile = profile,
+            chooserLabel = strings.shareWhatsappBtn
+        )
+    }
+
+    fun daysSinceDateKey(dateKey: String): Int {
+        if (dateKey.isBlank()) return 0
+        return try {
+            val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { isLenient = false }
+            val billDate = sdf.parse(dateKey.trim()) ?: return 0
+            val todayDate = sdf.parse(todayIso()) ?: Date()
+            val diffMs = todayDate.time - billDate.time
+            (diffMs / 86_400_000L).toInt().coerceAtLeast(0)
         } catch (_: Exception) {
-            // Fall back to system chooser only if neither WhatsApp app is installed
+            0
+        }
+    }
+
+    fun daysSinceReminderAnchor(invoice: Invoice): Int {
+        val anchor = invoice.lastReminderDateKey.trim().ifBlank { invoice.dateKey.trim() }
+        return daysSinceDateKey(anchor)
+    }
+
+    fun isReminderDue(invoice: Invoice, reminderIntervalDays: Int): Boolean {
+        val isPaid = com.example.data.model.PaymentStatus.fromCode(invoice.paymentStatus) ==
+            com.example.data.model.PaymentStatus.PAID
+        if (isPaid) return false
+        val interval = reminderIntervalDays.coerceIn(1, 3650)
+        return daysSinceReminderAnchor(invoice) >= interval
+    }
+
+    fun wasRemindedToday(invoice: Invoice): Boolean =
+        invoice.lastReminderDateKey.trim() == todayIso()
+
+    private fun normalizeIndianWhatsAppDigits(phone: String): String {
+        val digits = phone.filter { it.isDigit() }
+        return when {
+            digits.length == 10 -> "91$digits"
+            digits.length == 12 && digits.startsWith("91") -> digits
+            digits.length in 11..15 -> digits
+            else -> ""
+        }
+    }
+
+    fun buildPendingReminderMessage(
+        invoice: Invoice,
+        profile: UserProfile?,
+        strings: HipStrings,
+        includeQrHint: Boolean
+    ): String {
+        val shopName = resolveShopName(invoice, profile)
+        val amountFormatted = IndianCurrencyFormatter.formatInr(invoice.grandTotal)
+        val dateText = invoice.dateKey.ifBlank { todayIso() }
+        val sb = StringBuilder()
+        sb.append("*$shopName* — ${strings.reminderHeader}\n")
+        if (!profile?.mobile.isNullOrBlank()) {
+            sb.append("Ph: ${profile?.mobile}\n")
+        }
+        sb.append("━━━━━━━━━━━━━━━\n")
+        sb.append(String.format(strings.reminderGreeting, invoice.customerName.ifBlank { "Customer" }))
+        sb.append("\n\n")
+        sb.append(
+            String.format(
+                strings.reminderBodyLine,
+                amountFormatted,
+                invoice.billNumber,
+                dateText,
+                shopName
+            )
+        )
+        sb.append("\n")
+        if (includeQrHint) {
+            sb.append("\n${strings.reminderScanQrLine}\n")
+        }
+        sb.append("\n_${strings.waFooter} • ${shopName}_")
+        return sb.toString()
+    }
+
+    /**
+     * Sends a Pending Payment Reminder on WhatsApp with the exact-amount UPI QR Code PNG attached
+     * (no raw UPI link text). Pre-targets the customer's phone when available.
+     */
+    fun sendPendingReminderViaWhatsApp(
+        context: Context,
+        invoice: Invoice,
+        profile: UserProfile?,
+        strings: HipStrings
+    ) {
+        val shopName = resolveShopName(invoice, profile)
+        val effectiveUpiId = invoice.shopUpiId.trim().takeIf { it.contains("@") }
+            ?: profile?.upiId?.trim().takeIf { it?.contains("@") == true }.orEmpty()
+        val freshUpiUri = if (effectiveUpiId.contains("@")) {
+            UpiQrUtils.buildDynamicUpiUri(
+                upiId = effectiveUpiId,
+                shopName = shopName,
+                amount = invoice.grandTotal,
+                billNumber = invoice.billNumber
+            )
+        } else {
+            invoice.upiUri
+        }
+        val qrFile = if (freshUpiUri.isNotBlank()) {
+            runCatching {
+                generateWhatsAppQrCardPng(
+                    context = context,
+                    invoice = invoice,
+                    shopName = shopName,
+                    upiUri = freshUpiUri,
+                    isPaid = false,
+                    strings = strings
+                )
+            }.getOrNull()
+        } else {
+            null
         }
 
-        context.startActivity(Intent.createChooser(imageIntent, strings.shareWhatsappBtn))
+        val reminderText = buildPendingReminderMessage(
+            invoice = invoice,
+            profile = profile,
+            strings = strings,
+            includeQrHint = qrFile != null && qrFile.exists()
+        )
+        val cleanWaDigits = normalizeIndianWhatsAppDigits(invoice.customerPhone)
+
+        if (qrFile == null || !qrFile.exists()) {
+            if (cleanWaDigits.isNotBlank()) {
+                launchDirectWhatsAppTextToPhone(
+                    context = context,
+                    cleanWaDigits = cleanWaDigits,
+                    message = reminderText,
+                    profile = profile,
+                    chooserLabel = strings.sendWhatsappReminderBtn
+                )
+                return
+            }
+            shareOnWhatsApp(context, reminderText, profile, strings.sendWhatsappReminderBtn)
+            return
+        }
+
+        val uri = FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            qrFile
+        )
+        grantUriPermissionForWhatsAppApps(context, uri)
+        val imageIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "image/png"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_TEXT, reminderText)
+            if (cleanWaDigits.isNotBlank()) {
+                putExtra("jid", "${cleanWaDigits}@s.whatsapp.net")
+            }
+            clipData = ClipData.newRawUri("$shopName Payment Reminder QR", uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+
+        launchTargetedWhatsAppIntent(
+            context = context,
+            baseIntent = imageIntent,
+            profile = profile,
+            chooserLabel = strings.sendWhatsappReminderBtn
+        )
+    }
+
+    /**
+     * Opens the device's default SMS / Text Messaging app pre-filled with the customer's phone
+     * number (if present) and a polite pending payment reminder message from the shop.
+     */
+    fun sendPendingReminderViaSms(
+        context: Context,
+        invoice: Invoice,
+        profile: UserProfile?,
+        strings: HipStrings
+    ): Boolean {
+        val message = buildPendingReminderMessage(
+            invoice = invoice,
+            profile = profile,
+            strings = strings,
+            includeQrHint = false
+        ).replace("*", "").replace("_", "")
+        val cleanPhone = invoice.customerPhone.filter { it.isDigit() || it == '+' }
+        val smsUri = Uri.parse("smsto:$cleanPhone")
+        val smsIntent = Intent(Intent.ACTION_SENDTO, smsUri).apply {
+            putExtra("sms_body", message)
+        }
+        return try {
+            context.startActivity(smsIntent)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun buildOwnerDueSummaryMessage(
+        dueInvoices: List<Invoice>,
+        profile: UserProfile?,
+        strings: HipStrings
+    ): String {
+        val shopName = profile?.shopName?.trim()?.takeIf { it.isNotBlank() }
+            ?: profile?.ownerName?.trim()?.takeIf { it.isNotBlank() }
+            ?: "My Shop"
+        val totalDue = dueInvoices.sumOf { it.grandTotal }
+        val sb = StringBuilder()
+        sb.append("*$shopName* — ${strings.ownerSummaryHeader}\n")
+        sb.append("━━━━━━━━━━━━━━━\n")
+        dueInvoices.forEachIndexed { idx, inv ->
+            val days = daysSinceDateKey(inv.dateKey)
+            val amt = IndianCurrencyFormatter.formatInr(inv.grandTotal)
+            val phonePart = if (inv.customerPhone.isNotBlank()) " (${inv.customerPhone})" else ""
+            sb.append("${idx + 1}. *${inv.customerName}*$phonePart — *$amt*\n")
+            sb.append("   ${inv.billNumber} • ${inv.dateKey} (${days}d)\n")
+        }
+        sb.append("━━━━━━━━━━━━━━━\n")
+        sb.append("*${String.format(strings.ownerSummaryTotalLine, IndianCurrencyFormatter.formatInr(totalDue), dueInvoices.size)}*")
+        return sb.toString()
+    }
+
+    /**
+     * Sends a complete pending-payment due summary directly to the Shop Owner's own WhatsApp
+     * (using profile.mobile when available, or opens WhatsApp picker).
+     */
+    fun sendOwnerDueSummaryViaWhatsApp(
+        context: Context,
+        dueInvoices: List<Invoice>,
+        profile: UserProfile?,
+        strings: HipStrings
+    ) {
+        if (dueInvoices.isEmpty()) return
+        val message = buildOwnerDueSummaryMessage(dueInvoices, profile, strings)
+        val ownerDigits = normalizeIndianWhatsAppDigits(profile?.mobile.orEmpty())
+        if (ownerDigits.isNotBlank()) {
+            launchDirectWhatsAppTextToPhone(
+                context = context,
+                cleanWaDigits = ownerDigits,
+                message = message,
+                profile = profile,
+                chooserLabel = strings.sendOwnerSummaryBtn
+            )
+            return
+        }
+        shareOnWhatsApp(context, message, profile, strings.sendOwnerSummaryBtn)
+    }
+
+    /**
+     * Opens the default SMS app pre-filled with the Shop Owner's mobile number (if set)
+     * and the complete pending-payment summary.
+     */
+    fun sendOwnerDueSummaryViaSms(
+        context: Context,
+        dueInvoices: List<Invoice>,
+        profile: UserProfile?,
+        strings: HipStrings
+    ): Boolean {
+        if (dueInvoices.isEmpty()) return false
+        val message = buildOwnerDueSummaryMessage(dueInvoices, profile, strings)
+            .replace("*", "")
+            .replace("_", "")
+        val ownerPhone = profile?.mobile.orEmpty().filter { it.isDigit() || it == '+' }
+        val smsUri = Uri.parse("smsto:$ownerPhone")
+        val smsIntent = Intent(Intent.ACTION_SENDTO, smsUri).apply {
+            putExtra("sms_body", message)
+        }
+        return try {
+            context.startActivity(smsIntent)
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun generateWhatsAppQrCardPng(
@@ -420,34 +880,21 @@ object InvoiceShareUtils {
         return file
     }
 
-    fun shareOnWhatsApp(context: Context, text: String) {
-        // 1. Open standard WhatsApp directly
-        try {
-            val waIntent = Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"
-                putExtra(Intent.EXTRA_TEXT, text)
-                setPackage("com.whatsapp")
-            }
-            context.startActivity(waIntent)
+    fun shareOnWhatsApp(
+        context: Context,
+        text: String,
+        profile: UserProfile? = null,
+        chooserLabel: String = "Share on WhatsApp"
+    ) {
+        val textIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, text)
+        }
+        if (launchTargetedWhatsAppIntent(context, textIntent, profile, chooserLabel)) {
             return
-        } catch (_: Exception) {
-            // Try WhatsApp Business next
         }
 
-        // 2. Open WhatsApp Business directly
-        try {
-            val waBizIntent = Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"
-                putExtra(Intent.EXTRA_TEXT, text)
-                setPackage("com.whatsapp.w4b")
-            }
-            context.startActivity(waBizIntent)
-            return
-        } catch (_: Exception) {
-            // Try WhatsApp universal send link next
-        }
-
-        // 3. Direct WhatsApp universal link fallback (handles OEM package-visibility quirks)
+        // Direct WhatsApp universal link fallback (handles OEM package-visibility quirks)
         try {
             val encodedText = URLEncoder.encode(text, "UTF-8")
             val waUrlIntent = Intent(
@@ -460,13 +907,7 @@ object InvoiceShareUtils {
             // Final fallback to system share sheet if WhatsApp is not installed at all
         }
 
-        val fallback = Intent.createChooser(
-            Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"
-                putExtra(Intent.EXTRA_TEXT, text)
-            },
-            "Share Invoice"
-        )
+        val fallback = Intent.createChooser(textIntent, chooserLabel)
         context.startActivity(fallback)
     }
 
@@ -616,6 +1057,10 @@ object InvoiceShareUtils {
         canvas.drawText(invoice.customerName, 36f, y, valuePaint)
         canvas.drawText(invoice.billNumber, 360f, y, valuePaint)
         canvas.drawText(invoice.dateKey.ifBlank { todayIso() }, 480f, y, bodyPaint)
+        if (invoice.customerPhone.isNotBlank()) {
+            y += 14f
+            canvas.drawText("Ph: ${invoice.customerPhone}", 36f, y, bodyPaint)
+        }
 
         y += 24f
         val linePaint = Paint().apply {
@@ -802,6 +1247,10 @@ object InvoiceShareUtils {
         canvas.drawText("${strings.dateLabel}: ${invoice.dateKey}", 10f, y, leftText)
         y += 11f
         canvas.drawText("${strings.billedToLabel}: ${invoice.customerName.take(24)}", 10f, y, leftBold)
+        if (invoice.customerPhone.isNotBlank()) {
+            y += 10f
+            canvas.drawText("Ph: ${invoice.customerPhone.take(20)}", 10f, y, leftText)
+        }
         y += 8f
         canvas.drawLine(10f, y, pageWidth - 10f, y, dashPaint)
         y += 12f

@@ -3,6 +3,7 @@ package com.example.data.ai
 import android.util.Log
 import com.example.data.model.AppLanguage
 import com.example.data.model.DraftLineItem
+import com.example.data.model.ShopProduct
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
@@ -15,16 +16,19 @@ import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
+import com.google.firebase.appcheck.FirebaseAppCheck
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 
 private const val TAG = "InvoiceAiParser"
-private const val PRIMARY_TIMEOUT_MS = 25_000L
-private const val FALLBACK_TIMEOUT_MS = 35_000L
+private const val PRIMARY_TIMEOUT_MS = 10_000L
+private const val FALLBACK_TIMEOUT_MS = 25_000L
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -43,6 +47,7 @@ private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
 data class ParsedBillResult(
     val transcript: String,
     val customerName: String,
+    val customerPhone: String,
     val items: List<DraftLineItem>,
     val gstPercent: Int?,
     val discountAmount: Double?
@@ -50,97 +55,75 @@ data class ParsedBillResult(
 
 class InvoiceAiParser {
 
+    // Ultra-compact structured schema: skips verbose transcript generation to minimize output tokens & hit 1-5s latency
     private val invoiceSchema = Schema.obj(
         properties = mapOf(
-            "transcript" to Schema.string(
-                description = "Clean transcription of what the shopkeeper spoke or typed"
-            ),
-            "customerName" to Schema.string(
-                description = "Customer or party name if mentioned, otherwise empty string"
-            ),
-            "gstPercent" to Schema.integer(
-                description = "GST percentage slab if mentioned (0, 5, 12, or 18), otherwise 0"
-            ),
-            "discountAmount" to Schema.double(
-                description = "Flat discount amount in INR if mentioned, otherwise 0.0"
-            ),
+            "customerName" to Schema.string(description = "Customer name or empty"),
+            "customerPhone" to Schema.string(description = "10-digit phone digits or empty"),
+            "gstPercent" to Schema.integer(description = "0, 5, 12, or 18"),
+            "discountAmount" to Schema.double(description = "Flat INR discount or 0"),
             "items" to Schema.array(
                 items = Schema.obj(
                     properties = mapOf(
-                        "name" to Schema.string(description = "Clean item or service/charge name"),
-                        "quantity" to Schema.double(description = "Numeric quantity, default 1.0"),
-                        "unit" to Schema.string(
-                            description = "Short unit: pcs, meter, kg, gram, liter, box, set, dozen, hours, or service"
-                        ),
-                        "rate" to Schema.double(description = "Unit rate in INR")
+                        "name" to Schema.string(description = "Clean item/service name"),
+                        "quantity" to Schema.double(description = "Qty, default 1"),
+                        "unit" to Schema.string(description = "pcs/meter/kg/gram/liter/box/set/dozen/hours/service"),
+                        "rate" to Schema.double(description = "Unit rate INR")
                     )
                 ),
-                description = "All billable items, labour, and extra charges like delivery or fitting"
+                description = "Bill items and charges"
             )
         ),
-        optionalProperties = listOf("transcript", "gstPercent", "discountAmount")
+        optionalProperties = listOf("customerPhone", "gstPercent", "discountAmount")
     )
 
     private val systemPrompt = content {
         text(
             """
-            You are an expert Indian billing assistant for HIP (Hisab In Pocket), used by Indian shopkeepers, textile workshops, mechanics, and local traders.
-            Parse natural spoken audio or typed orders in English, Gujarati, or Hindi into structured JSON invoice fields.
-
-            CRITICAL LANGUAGE & SCRIPT MATCHING RULE (MUST FOLLOW STRICTLY):
-            - Detect the exact language the user actually spoke (or wrote):
-              1. If spoken in GUJARATI (ગુજરાતી) -> Write `transcript`, `customerName`, and EVERY item `name` STRICTLY in GUJARATI SCRIPT (ગુજરાતી લિપિ). NEVER transliterate Gujarati speech into English/Roman letters!
-                 Example Gujarati audio: "રમેશભાઈના નામે 500 મીટર ગ્રે કાપડ 42 રૂપિયાના ભાવે અને 200 ડિલિવરી ચાર્જ"
-                 -> transcript="રમેશભાઈના નામે 500 મીટર ગ્રે કાપડ 42 રૂપિયાના ભાવે અને 200 ડિલિવરી ચાર્જ"
-                 -> customerName="રમેશભાઈ", items=[{name:"ગ્રે કાપડ", quantity:500, unit:"meter", rate:42}, {name:"ડિલિવરી ચાર્જ", quantity:1, unit:"service", rate:200}]
-              2. If spoken in HINDI (हिंदी) -> Write `transcript`, `customerName`, and EVERY item `name` STRICTLY in HINDI DEVANAGARI SCRIPT (देवनागरी लिपि). NEVER transliterate Hindi speech into English/Roman letters!
-                 Example Hindi audio: "रमेश भाई के नाम पर 500 मीटर ग्रे कपड़ा 42 रुपये के भाव से और 200 डिलीवरी चार्ज"
-                 -> transcript="रमेश भाई के नाम पर 500 मीटर ग्रे कपड़ा 42 रुपये के भाव से और 200 डिलीवरी चार्ज"
-                 -> customerName="रमेश भाई", items=[{name:"ग्रे कपड़ा", quantity:500, unit:"meter", rate:42}, {name:"डिलीवरी चार्ज", quantity:1, unit:"service", rate:200}]
-              3. If spoken in ENGLISH -> Write `transcript`, `customerName`, and EVERY item `name` STRICTLY in clean ENGLISH (Title Case for names).
-                 Example English audio: "For Ramesh 500 meter grey fabric at 42 rupees and 200 delivery charge"
-                 -> transcript="For Ramesh 500 meter grey fabric at 42 rupees and 200 delivery charge"
-                 -> customerName="Ramesh", items=[{name:"Grey Fabric", quantity:500, unit:"meter", rate:42}, {name:"Delivery Charge", quantity:1, unit:"service", rate:200}]
-            - Always follow the language actually SPOKEN in the audio, even if the app UI language is different.
-
-            Extraction Rules:
-            1. Always populate `transcript` in the spoken language's native script.
-            2. Extract customerName cleanly in the spoken language's script. If none mentioned, return "".
-            3. Extract EVERY item, service, labour charge, fitting charge, or delivery charge as a separate line item in `items`.
-            4. Understand spoken Indian numbers and billing terms:
-               - "ke bhav se" / "na bhave" / "per piece" / "eka" means unit rate.
-               - "total 500" or "flat 200 charge" means quantity=1, rate=amount.
-               - Keep JSON numeric fields as standard digits (0-9).
-               - Map `unit` to one of: pcs, meter, kg, gram, liter, box, set, dozen, hours, service.
-            5. If GST is mentioned (e.g. "5% GST", "18 taka GST"), snap gstPercent to 0, 5, 12, or 18. Otherwise 0.
-            6. If discount is mentioned (e.g. "100 rupiya discount", "50 less karo"), set discountAmount to that number. Otherwise 0.
+            Ultra-fast Indian shop bill extractor (English/Gujarati/Hindi). Output strict JSON only.
+            SCRIPT: Match spoken/written script strictly (Gujarati->ગુજરાતી, Hindi->हिंदी, English->English). Never Romanize Gujarati/Hindi.
+            AUTO-CORRECT: When ON, fix misheard Indian shop item names cleanly and strip filler words ("rupaiye", "na bhave", "ke bhav se").
+            CATALOG: When Catalog is provided and the user does NOT speak a rate for a matching product, auto-fill its saved rate and unit (matching across English/Hindi/Gujarati pronunciations). If the user DOES speak a rate explicitly, ALWAYS use the spoken rate. If no rate is spoken and no catalog item matches, output rate=0.
+            FIELDS: customerName (else ""), customerPhone (10-digit mobile only, never confuse with rate/qty, else ""), gstPercent (0/5/12/18), discountAmount (INR, else 0), items (every product/labour/delivery charge; flat charges qty=1, unit="service").
             """.trimIndent()
         )
     }
 
-    private fun buildConfig(level: ThinkingLevel) = generationConfig {
+    private fun buildConfig(level: ThinkingLevel, maxTokens: Int) = generationConfig {
         responseMimeType = "application/json"
         responseSchema = invoiceSchema
-        maxOutputTokens = 4096
+        maxOutputTokens = maxTokens
+        temperature = 0.0f
         thinkingConfig = thinkingConfig {
             thinkingLevel = level
         }
     }
 
+    // Ultra-fast multimodal primary model (1-5s audio-to-JSON extraction)
     private val primaryModel: GenerativeModel by lazy {
         Firebase.ai.generativeModel(
-            modelName = "gemini-4-hydrogen",
-            generationConfig = buildConfig(ThinkingLevel.LOW),
+            modelName = "gemini-3.5-flash-lite",
+            generationConfig = buildConfig(ThinkingLevel.MINIMAL, maxTokens = 2048),
             systemInstruction = systemPrompt
         )
     }
 
+    // High-accuracy fallback on transient timeout / 429 / 503
     private val fallbackModel: GenerativeModel by lazy {
         Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
-            generationConfig = buildConfig(ThinkingLevel.MINIMAL),
+            modelName = "gemini-4-hydrogen",
+            generationConfig = buildConfig(ThinkingLevel.LOW, maxTokens = 4096),
             systemInstruction = systemPrompt
         )
+    }
+
+    /**
+     * Pre-initializes the lazy Gemini model and pre-fetches a cached App Check token
+     * so the very first Stop-and-Fill audio request executes with zero cold-start wait.
+     */
+    fun warmUp() {
+        runCatching { primaryModel }
+        runCatching { FirebaseAppCheck.getInstance().getAppCheckToken(false) }
     }
 
     private fun isTransientAiFailure(e: Exception): Boolean {
@@ -173,34 +156,49 @@ class InvoiceAiParser {
         return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallbackModel) }
     }
 
-    suspend fun parseOrderText(orderText: String, activeLanguage: AppLanguage): ParsedBillResult {
+    private fun buildCompactCatalogHint(catalogProducts: List<ShopProduct>): String {
+        if (catalogProducts.isEmpty()) return ""
+        val entries = catalogProducts
+            .asSequence()
+            .filter { it.name.isNotBlank() && it.rate > 0.0 }
+            .take(80)
+            .joinToString("; ") { prod ->
+                "${prod.name.trim()}=${formatCompactDecimal(prod.rate)}/${prod.unit.ifBlank { "pcs" }}"
+            }
+        return if (entries.isBlank()) "" else "\nCatalog:$entries"
+    }
+
+    suspend fun parseOrderText(
+        orderText: String,
+        activeLanguage: AppLanguage,
+        autoCorrectEnabled: Boolean = true,
+        catalogProducts: List<ShopProduct> = emptyList()
+    ): ParsedBillResult = withContext(Dispatchers.IO) {
         val trimmed = orderText.trim()
         require(trimmed.isNotEmpty()) { "Order text cannot be empty" }
 
+        val ac = if (autoCorrectEnabled) "AC:ON" else "AC:OFF"
+        val catalogHint = buildCompactCatalogHint(catalogProducts)
         val prompt = content {
-            text(
-                "App UI hint language: ${activeLanguage.nativeLabel}. " +
-                    "Preserve the exact script of the order (English in English, Gujarati in ગુજરાતી script, Hindi in हिंदी Devanagari script). " +
-                    "Parse this shop order into invoice JSON:\n$trimmed"
-            )
+            text("Lang:${activeLanguage.nativeLabel}|$ac$catalogHint\n$trimmed")
         }
-        return executeAndParse(prompt, fallbackTranscript = trimmed)
+        executeAndParse(prompt, fallbackTranscript = trimmed)
     }
 
-    suspend fun parseOrderAudio(audioBytes: ByteArray, activeLanguage: AppLanguage): ParsedBillResult {
+    suspend fun parseOrderAudio(
+        audioBytes: ByteArray,
+        activeLanguage: AppLanguage,
+        autoCorrectEnabled: Boolean = true,
+        catalogProducts: List<ShopProduct> = emptyList()
+    ): ParsedBillResult = withContext(Dispatchers.IO) {
         require(audioBytes.isNotEmpty()) { "Recorded audio is empty" }
+        val ac = if (autoCorrectEnabled) "AC:ON" else "AC:OFF"
+        val catalogHint = buildCompactCatalogHint(catalogProducts)
         val prompt = content {
             inlineData(bytes = audioBytes, mimeType = "audio/mp4")
-            text(
-                "App UI hint language: ${activeLanguage.nativeLabel}. " +
-                    "Listen carefully to the spoken language in this audio. " +
-                    "If the speaker speaks Gujarati, write transcript, customerName, and all item names strictly in Gujarati script (ગુજરાતી). " +
-                    "If the speaker speaks Hindi, write transcript, customerName, and all item names strictly in Hindi Devanagari script (हिंदी). " +
-                    "If the speaker speaks English, write transcript, customerName, and all item names strictly in English. " +
-                    "Never romanize Gujarati or Hindi speech into English letters. Return valid invoice JSON."
-            )
+            text("Lang:${activeLanguage.nativeLabel}|$ac$catalogHint\nExtract bill JSON in spoken script.")
         }
-        return executeAndParse(prompt, fallbackTranscript = "")
+        executeAndParse(prompt, fallbackTranscript = "")
     }
 
     private suspend fun executeAndParse(prompt: Content, fallbackTranscript: String): ParsedBillResult {
@@ -217,8 +215,12 @@ class InvoiceAiParser {
         }
 
         val json = JSONObject(jsonString)
-        val transcript = json.optString("transcript", "").trim().ifBlank { fallbackTranscript }
         val customerName = json.optString("customerName", "").trim()
+        val rawPhone = json.optString("customerPhone", "")
+            .filter { it.isDigit() || it == '+' }
+            .trim()
+            .take(15)
+        val customerPhone = if (rawPhone.count { it.isDigit() } >= 10) rawPhone else ""
         val rawGst = json.optInt("gstPercent", 0)
         val snappedGst = when {
             rawGst >= 15 -> 18
@@ -236,7 +238,7 @@ class InvoiceAiParser {
                 val name = obj.optString("name", "").trim()
                 if (name.isBlank()) continue
                 val qty = obj.optDouble("quantity", 1.0).takeIf { !it.isNaN() && it > 0.0 } ?: 1.0
-                val unit = obj.optString("unit", "pcs").trim().ifBlank { "pcs" }
+                val unit = normalizeUnit(obj.optString("unit", "pcs"))
                 val rate = obj.optDouble("rate", 0.0).takeIf { !it.isNaN() && it >= 0.0 } ?: 0.0
                 parsedItems.add(
                     DraftLineItem(
@@ -253,13 +255,38 @@ class InvoiceAiParser {
             throw IllegalStateException("Could not detect any bill items. Try speaking item name, quantity, and rate clearly.")
         }
 
+        val summaryTranscript = fallbackTranscript.ifBlank {
+            parsedItems.joinToString(", ") { item ->
+                "${item.name} ${item.quantityText} ${item.unit}" +
+                    if (item.rateText.isNotBlank()) " @₹${item.rateText}" else ""
+            }
+        }
+
         return ParsedBillResult(
-            transcript = transcript,
+            transcript = summaryTranscript,
             customerName = customerName,
+            customerPhone = customerPhone,
             items = parsedItems,
             gstPercent = if (snappedGst > 0) snappedGst else null,
             discountAmount = discount
         )
+    }
+
+    private fun normalizeUnit(raw: String): String {
+        val cleaned = raw.trim().lowercase(java.util.Locale.US)
+        return when (cleaned) {
+            "pc", "pcs", "piece", "pieces", "pis", "pice", "nag" -> "pcs"
+            "m", "mtr", "mtrs", "meter", "meters", "metre", "metres", "mitar" -> "meter"
+            "kg", "kgs", "kilo", "kilos", "kilogram" -> "kg"
+            "g", "gm", "gms", "gram", "grams" -> "gram"
+            "l", "ltr", "ltrs", "liter", "liters", "litre", "litres" -> "liter"
+            "box", "boxes", "peti", "dabba" -> "box"
+            "set", "sets", "jodi" -> "set"
+            "doz", "dozen", "darjan", "dajan" -> "dozen"
+            "hr", "hrs", "hour", "hours", "ghanta" -> "hours"
+            "service", "charge", "labour", "labor", "delivery", "fitting" -> "service"
+            else -> cleaned.ifBlank { "pcs" }.take(16)
+        }
     }
 
     private fun formatCompactDecimal(value: Double): String {

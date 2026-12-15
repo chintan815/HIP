@@ -1,5 +1,9 @@
 package com.example.ui.screens
 
+import android.Manifest
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -19,9 +23,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.AccountBalanceWallet
+import androidx.compose.material.icons.filled.CalendarMonth
+import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.Receipt
@@ -38,6 +47,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -49,14 +60,23 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.example.data.localization.HipStrings
+import com.example.data.model.AppLanguage
+import com.example.data.model.AutoReminderChannel
 import com.example.data.model.BillType
 import com.example.data.model.UserProfile
+import com.example.data.model.WhatsAppAppPreference
+import com.example.ui.components.LegalAndSupportSectionCard
+import com.example.ui.components.LegalPolicyModal
+import com.example.ui.components.LegalPolicyPage
+import com.example.util.InvoiceShareUtils
+import com.example.util.PaymentReminderScheduler
 import com.example.ui.theme.AmberPro
 import com.example.ui.theme.AmberProContainer
 import com.example.ui.theme.BorderHairline
@@ -65,15 +85,18 @@ import com.example.ui.theme.EmeraldContainer
 import com.example.ui.theme.ErrorCrimson
 import com.example.ui.theme.OnAmberProContainer
 import com.example.ui.theme.OnEmeraldContainer
+import com.example.ui.theme.RoyalBlueContainer
 import com.example.ui.theme.RoyalBluePrimary
 import com.example.ui.viewmodel.HipFreemiumConfig
 
 @Composable
 fun BusinessProfileScreen(
     strings: HipStrings,
+    activeLanguage: AppLanguage,
     profile: UserProfile?,
     userEmail: String?,
-    todayBillCount: Int,
+    monthlyBillCount: Int,
+    savedProductCount: Int,
     isSaving: Boolean,
     onSaveProfile: (
         shopName: String,
@@ -82,11 +105,21 @@ fun BusinessProfileScreen(
         address: String,
         gstNumber: String,
         upiId: String,
-        defaultBillType: BillType
+        defaultBillType: BillType,
+        reminderIntervalDays: Int,
+        autoReminderEnabled: Boolean,
+        autoReminderChannel: AutoReminderChannel,
+        whatsappApp: WhatsAppAppPreference
     ) -> Unit,
+    onOpenProductsPage: () -> Unit,
+    onShowMessage: (String) -> Unit,
     onOpenProModal: () -> Unit,
     onSignOut: () -> Unit
 ) {
+    val context = LocalContext.current
+    val installedWhatsApp = remember(context) {
+        InvoiceShareUtils.detectInstalledWhatsAppApps(context)
+    }
     var shopName by remember { mutableStateOf("") }
     var ownerName by remember { mutableStateOf("") }
     var mobile by remember { mutableStateOf("") }
@@ -94,7 +127,30 @@ fun BusinessProfileScreen(
     var gstNumber by remember { mutableStateOf("") }
     var upiId by remember { mutableStateOf("") }
     var defaultBillType by remember { mutableStateOf(BillType.ESTIMATE) }
+    var reminderIntervalDays by remember { mutableStateOf(7) }
+    var customReminderText by remember { mutableStateOf("7") }
+    var autoReminderEnabled by remember { mutableStateOf(true) }
+    var autoReminderChannel by remember { mutableStateOf(AutoReminderChannel.WHATSAPP) }
+    var whatsappApp by remember { mutableStateOf(WhatsAppAppPreference.ASK) }
     var initializedFromCloud by remember { mutableStateOf(false) }
+    var activeLegalPage by remember { mutableStateOf<LegalPolicyPage?>(null) }
+
+    if (activeLegalPage != null) {
+        LegalPolicyModal(
+            initialPage = activeLegalPage!!,
+            strings = strings,
+            activeLanguage = activeLanguage,
+            onDismiss = { activeLegalPage = null }
+        )
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (!granted) {
+            onShowMessage(strings.notificationPermissionDeniedMsg)
+        }
+    }
 
     LaunchedEffect(profile) {
         if (profile != null && !initializedFromCloud) {
@@ -104,10 +160,22 @@ fun BusinessProfileScreen(
             address = profile.address
             gstNumber = profile.gstNumber
             upiId = profile.upiId
-            defaultBillType = BillType.fromCode(profile.defaultBillType)
+            defaultBillType = if (profile.hasGstNumber) {
+                BillType.fromCode(profile.defaultBillType)
+            } else {
+                BillType.ESTIMATE
+            }
+            reminderIntervalDays = profile.effectiveReminderDays
+            customReminderText = profile.effectiveReminderDays.toString()
+            autoReminderEnabled = profile.autoReminderEnabled
+            autoReminderChannel = profile.effectiveAutoReminderChannel
+            whatsappApp = profile.effectiveWhatsAppApp
             initializedFromCloud = true
         }
     }
+
+    val hasGstInput = gstNumber.trim().isNotBlank()
+    val effectiveReminderDays = customReminderText.toIntOrNull()?.coerceIn(1, 3650) ?: reminderIntervalDays
 
     Box(
         modifier = Modifier.fillMaxSize(),
@@ -163,13 +231,87 @@ fun BusinessProfileScreen(
                             } else {
                                 String.format(
                                     strings.freeQuotaBanner,
-                                    todayBillCount.coerceAtMost(HipFreemiumConfig.FREE_DAILY_INVOICE_LIMIT)
+                                    monthlyBillCount.coerceAtMost(HipFreemiumConfig.FREE_MONTHLY_INVOICE_LIMIT)
                                 )
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = if (proEnabled) OnEmeraldContainer else OnAmberProContainer
                         )
                     }
+                }
+            }
+
+            // Shop Product Catalog & Auto-Rate Fill Entry Card
+            Card(
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                border = BorderStroke(1.5.dp, RoyalBluePrimary.copy(alpha = 0.28f)),
+                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onOpenProductsPage)
+                    .testTag("open_shop_products_card")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = RoyalBlueContainer,
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Filled.Inventory2,
+                                contentDescription = strings.shopProductsCardTitle,
+                                tint = RoyalBluePrimary,
+                                modifier = Modifier.size(26.dp)
+                            )
+                        }
+                    }
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = strings.shopProductsCardTitle,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = RoyalBluePrimary,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = EmeraldContainer
+                            ) {
+                                Text(
+                                    text = String.format(strings.shopProductsCountBadge, savedProductCount),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = OnEmeraldContainer,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                        Text(
+                            text = strings.shopProductsCardSubtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = null,
+                        tint = RoyalBluePrimary,
+                        modifier = Modifier.size(24.dp)
+                    )
                 }
             }
 
@@ -238,6 +380,83 @@ fun BusinessProfileScreen(
                             .testTag("profile_mobile_input")
                     )
 
+                    // Shop WhatsApp App Selector (WhatsApp vs WhatsApp Business vs Ask Each Time)
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = EmeraldContainer.copy(alpha = 0.45f),
+                        border = BorderStroke(1.dp, EmeraldAction.copy(alpha = 0.35f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("profile_whatsapp_app_section")
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = strings.shopWhatsappAppTitle,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = OnEmeraldContainer,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = if (mobile.trim().isNotBlank()) {
+                                    String.format(strings.shopWhatsappAppSubtitle, mobile.trim())
+                                } else {
+                                    strings.shopWhatsappAppSubtitleNoNum
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                ProfileModeChip(
+                                    label = strings.waAppStandard,
+                                    selected = whatsappApp == WhatsAppAppPreference.WHATSAPP,
+                                    locked = false,
+                                    onClick = { whatsappApp = WhatsAppAppPreference.WHATSAPP },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("profile_wa_app_whatsapp")
+                                )
+                                ProfileModeChip(
+                                    label = strings.waAppBusiness,
+                                    selected = whatsappApp == WhatsAppAppPreference.WHATSAPP_BUSINESS,
+                                    locked = false,
+                                    onClick = { whatsappApp = WhatsAppAppPreference.WHATSAPP_BUSINESS },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("profile_wa_app_business")
+                                )
+                                ProfileModeChip(
+                                    label = strings.waAppAskEachTime,
+                                    selected = whatsappApp == WhatsAppAppPreference.ASK,
+                                    locked = false,
+                                    onClick = { whatsappApp = WhatsAppAppPreference.ASK },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("profile_wa_app_ask")
+                                )
+                            }
+                            val detectedText = when {
+                                installedWhatsApp.hasBoth -> strings.waDetectedBoth
+                                installedWhatsApp.hasWhatsAppBusiness -> strings.waDetectedOnlyBusiness
+                                installedWhatsApp.hasWhatsApp -> strings.waDetectedOnlyStandard
+                                else -> strings.waDetectedNone
+                            }
+                            Text(
+                                text = detectedText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = OnEmeraldContainer,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+
                     OutlinedTextField(
                         value = address,
                         onValueChange = { address = it.take(300) },
@@ -254,7 +473,12 @@ fun BusinessProfileScreen(
 
                     OutlinedTextField(
                         value = gstNumber,
-                        onValueChange = { gstNumber = it.uppercase().take(25) },
+                        onValueChange = { next ->
+                            gstNumber = next.uppercase().take(25)
+                            if (gstNumber.trim().isBlank() && defaultBillType == BillType.TAX_INVOICE) {
+                                defaultBillType = BillType.ESTIMATE
+                            }
+                        },
                         label = { Text(strings.gstNumberLabel) },
                         placeholder = { Text(strings.gstNumberPlaceholder) },
                         leadingIcon = { Icon(Icons.Filled.Receipt, null, tint = RoyalBluePrimary) },
@@ -278,7 +502,7 @@ fun BusinessProfileScreen(
                             .testTag("profile_upi_input")
                     )
 
-                    // Default Bill Type Toggle
+                    // Default Bill Type Toggle (GST mode enabled only when GST Number is present)
                     Text(
                         text = strings.defaultBillModeLabel,
                         style = MaterialTheme.typography.labelLarge,
@@ -290,7 +514,8 @@ fun BusinessProfileScreen(
                     ) {
                         ProfileModeChip(
                             label = strings.estimateKaccha,
-                            selected = defaultBillType == BillType.ESTIMATE,
+                            selected = !hasGstInput || defaultBillType == BillType.ESTIMATE,
+                            locked = false,
                             onClick = { defaultBillType = BillType.ESTIMATE },
                             modifier = Modifier
                                 .weight(1f)
@@ -298,15 +523,242 @@ fun BusinessProfileScreen(
                         )
                         ProfileModeChip(
                             label = strings.taxInvoiceGst,
-                            selected = defaultBillType == BillType.TAX_INVOICE,
-                            onClick = { defaultBillType = BillType.TAX_INVOICE },
+                            selected = hasGstInput && defaultBillType == BillType.TAX_INVOICE,
+                            locked = !hasGstInput,
+                            onClick = {
+                                if (hasGstInput) {
+                                    defaultBillType = BillType.TAX_INVOICE
+                                }
+                            },
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("profile_mode_tax")
                         )
                     }
 
-                    Spacer(Modifier.height(4.dp))
+                    if (!hasGstInput) {
+                        Text(
+                            text = strings.gstLockedHint,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
+            // Pending Payment Reminder Schedule Customization Card
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                border = BorderStroke(1.dp, BorderHairline),
+                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("profile_reminder_settings_card")
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.NotificationsActive,
+                            contentDescription = null,
+                            tint = AmberPro,
+                            modifier = Modifier.size(24.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = strings.reminderSectionTitle,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = RoyalBluePrimary,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = strings.reminderSectionSubtitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    // Auto-Reminder ON/OFF Toggle
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (autoReminderEnabled) EmeraldContainer.copy(alpha = 0.55f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                        border = BorderStroke(
+                            1.dp,
+                            if (autoReminderEnabled) EmeraldAction.copy(alpha = 0.4f) else BorderHairline
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = strings.autoReminderToggleTitle,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = if (autoReminderEnabled) OnEmeraldContainer else MaterialTheme.colorScheme.onSurface,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = strings.autoReminderToggleSubtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Spacer(Modifier.width(10.dp))
+                            Switch(
+                                checked = autoReminderEnabled,
+                                onCheckedChange = { checked ->
+                                    autoReminderEnabled = checked
+                                    if (checked && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                        !PaymentReminderScheduler.hasNotificationPermission(context)
+                                    ) {
+                                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                    }
+                                },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = Color.White,
+                                    checkedTrackColor = EmeraldAction
+                                ),
+                                modifier = Modifier.testTag("profile_auto_reminder_switch")
+                            )
+                        }
+                    }
+
+                    // Preferred Auto-Reminder Channel (WhatsApp QR vs Text / SMS)
+                    Text(
+                        text = strings.autoReminderChannelLabel,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        ProfileModeChip(
+                            label = strings.channelWhatsappQr,
+                            selected = autoReminderChannel == AutoReminderChannel.WHATSAPP,
+                            locked = false,
+                            onClick = { autoReminderChannel = AutoReminderChannel.WHATSAPP },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("reminder_channel_whatsapp")
+                        )
+                        ProfileModeChip(
+                            label = strings.channelTextSms,
+                            selected = autoReminderChannel == AutoReminderChannel.SMS,
+                            locked = false,
+                            onClick = { autoReminderChannel = AutoReminderChannel.SMS },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("reminder_channel_sms")
+                        )
+                    }
+
+                    // Preset Row 1: 1 Week, 15 Days, 1 Month
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val row1 = listOf(
+                            7 to strings.reminderPreset1Week,
+                            15 to strings.reminderPreset15Days,
+                            30 to strings.reminderPreset1Month
+                        )
+                        row1.forEach { (days, label) ->
+                            ProfileModeChip(
+                                label = label,
+                                selected = effectiveReminderDays == days,
+                                locked = false,
+                                onClick = {
+                                    reminderIntervalDays = days
+                                    customReminderText = days.toString()
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("reminder_preset_$days")
+                            )
+                        }
+                    }
+
+                    // Preset Row 2: 3 Months, 6 Months
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val row2 = listOf(
+                            90 to strings.reminderPreset3Months,
+                            180 to strings.reminderPreset6Months
+                        )
+                        row2.forEach { (days, label) ->
+                            ProfileModeChip(
+                                label = label,
+                                selected = effectiveReminderDays == days,
+                                locked = false,
+                                onClick = {
+                                    reminderIntervalDays = days
+                                    customReminderText = days.toString()
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("reminder_preset_$days")
+                            )
+                        }
+                    }
+
+                    // Custom Days numeric input (1 to 3650 days)
+                    OutlinedTextField(
+                        value = customReminderText,
+                        onValueChange = { input ->
+                            val digits = input.filter { it.isDigit() }.take(4)
+                            customReminderText = digits
+                            digits.toIntOrNull()?.let { parsed ->
+                                if (parsed in 1..3650) {
+                                    reminderIntervalDays = parsed
+                                }
+                            }
+                        },
+                        label = { Text(strings.reminderCustomDaysLabel) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Filled.CalendarMonth,
+                                contentDescription = null,
+                                tint = RoyalBluePrimary
+                            )
+                        },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("profile_reminder_custom_days_input")
+                    )
+
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = AmberProContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = String.format(strings.reminderSummaryCaption, effectiveReminderDays),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = OnAmberProContainer,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                        )
+                    }
 
                     Button(
                         onClick = {
@@ -317,7 +769,11 @@ fun BusinessProfileScreen(
                                 address,
                                 gstNumber,
                                 upiId,
-                                defaultBillType
+                                if (hasGstInput) defaultBillType else BillType.ESTIMATE,
+                                effectiveReminderDays,
+                                autoReminderEnabled,
+                                autoReminderChannel,
+                                whatsappApp
                             )
                         },
                         enabled = !isSaving,
@@ -346,6 +802,12 @@ fun BusinessProfileScreen(
                     }
                 }
             }
+
+            // Support, Pricing & Policies Card (Pricing, Contact Us, Privacy, Terms, Refund Policy)
+            LegalAndSupportSectionCard(
+                strings = strings,
+                onOpenPage = { page -> activeLegalPage = page }
+            )
 
             // Account & Sign Out Card
             Card(
@@ -400,27 +862,46 @@ fun BusinessProfileScreen(
 private fun ProfileModeChip(
     label: String,
     selected: Boolean,
+    locked: Boolean = false,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Surface(
         shape = RoundedCornerShape(12.dp),
-        color = if (selected) RoyalBluePrimary else MaterialTheme.colorScheme.surfaceVariant,
-        border = BorderStroke(1.dp, if (selected) RoyalBluePrimary else BorderHairline),
+        color = when {
+            locked -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+            selected -> RoyalBluePrimary
+            else -> MaterialTheme.colorScheme.surfaceVariant
+        },
+        border = BorderStroke(1.dp, if (selected && !locked) RoyalBluePrimary else BorderHairline),
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick)
+            .then(if (locked) Modifier else Modifier.clickable(onClick = onClick))
     ) {
-        Box(
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 8.dp, vertical = 12.dp),
-            contentAlignment = Alignment.Center
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
         ) {
+            if (locked) {
+                Icon(
+                    imageVector = Icons.Filled.Lock,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                    modifier = Modifier.size(14.dp)
+                )
+                Spacer(Modifier.width(4.dp))
+            }
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelMedium,
-                color = if (selected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                color = when {
+                    locked -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
+                    selected -> Color.White
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                },
                 fontWeight = FontWeight.Bold,
                 textAlign = TextAlign.Center,
                 maxLines = 1

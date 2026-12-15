@@ -7,17 +7,23 @@ import com.example.data.ai.InvoiceAiParser
 import com.example.data.firebase.HipFirestoreRepository
 import com.example.data.localization.HipLocalization
 import com.example.data.model.AppLanguage
+import com.example.data.model.AutoReminderChannel
 import com.example.data.model.BillDraft
 import com.example.data.model.BillType
 import com.example.data.model.DraftLineItem
 import com.example.data.model.Invoice
 import com.example.data.model.PaymentStatus
 import com.example.data.model.PdfFormat
+import com.example.data.model.ShopProduct
 import com.example.data.model.UserProfile
+import com.example.data.model.WhatsAppAppPreference
 import com.example.data.payment.SubscriptionPlan
+import com.example.util.InvoiceShareUtils
 import com.example.util.UpiQrUtils
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -36,8 +42,8 @@ import java.util.Locale
 private const val TAG = "HipViewModel"
 
 object HipFreemiumConfig {
-    const val FREE_DAILY_INVOICE_LIMIT = 5
-    const val PRO_MONTHLY_PRICE_INR = 199.0
+    const val FREE_MONTHLY_INVOICE_LIMIT = 10
+    const val PRO_MONTHLY_PRICE_INR = 99.0
     const val PRO_APP_PAYEE_NAME = "HIP"
 
     fun buildProUpgradeUpiUri(
@@ -124,6 +130,22 @@ class HipViewModel(
     private val _snackbarMessage = MutableStateFlow<String?>(null)
     val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
 
+    private val _autoCorrectEnabled = MutableStateFlow(true)
+    val autoCorrectEnabled: StateFlow<Boolean> = _autoCorrectEnabled.asStateFlow()
+
+    private val _showAutoReminderDialog = MutableStateFlow(false)
+    val showAutoReminderDialog: StateFlow<Boolean> = _showAutoReminderDialog.asStateFlow()
+
+    private val _showProductsPage = MutableStateFlow(false)
+    val showProductsPage: StateFlow<Boolean> = _showProductsPage.asStateFlow()
+
+    private val _productSearchQuery = MutableStateFlow("")
+    val productSearchQuery: StateFlow<String> = _productSearchQuery.asStateFlow()
+
+    private val _isSavingProduct = MutableStateFlow(false)
+    val isSavingProduct: StateFlow<Boolean> = _isSavingProduct.asStateFlow()
+
+    private var hasAutoPromptedThisSession = false
     private var appliedInitialProfileDefaults = false
 
     val profileState: StateFlow<CloudDataState<UserProfile?>> = repository.observeUserProfile()
@@ -131,10 +153,14 @@ class HipViewModel(
             if (profile != null && !appliedInitialProfileDefaults) {
                 appliedInitialProfileDefaults = true
                 _language.value = AppLanguage.fromCode(profile.preferredLanguage)
-                val defaultType = BillType.fromCode(profile.defaultBillType)
+                val defaultType = if (profile.hasGstNumber) {
+                    BillType.fromCode(profile.defaultBillType)
+                } else {
+                    BillType.ESTIMATE
+                }
                 _billDraft.value = _billDraft.value.copy(
                     billType = defaultType,
-                    gstPercent = if (defaultType == BillType.TAX_INVOICE && _billDraft.value.gstPercent == 0) 5 else _billDraft.value.gstPercent
+                    gstPercent = if (defaultType == BillType.TAX_INVOICE && _billDraft.value.gstPercent == 0) 5 else 0
                 )
             }
             CloudDataState.Success(profile)
@@ -198,19 +224,52 @@ class HipViewModel(
             initialValue = SalesSummary()
         )
 
+    val productsState: StateFlow<CloudDataState<List<ShopProduct>>> = repository.observeProducts()
+        .map<List<ShopProduct>, CloudDataState<List<ShopProduct>>> { list ->
+            CloudDataState.Success(list)
+        }
+        .catch { error ->
+            val firestoreError = generateSequence(error) { it.cause }
+                .filterIsInstance<FirebaseFirestoreException>()
+                .firstOrNull()
+            if (firestoreError == null && error is CancellationException) throw error
+            val rootError = firestoreError ?: error
+            emit(CloudDataState.Error(rootError.message ?: "Failed to load shop products"))
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000L),
+            initialValue = CloudDataState.Loading
+        )
+
+    val filteredProducts: StateFlow<List<ShopProduct>> = combine(productsState, _productSearchQuery) { state, query ->
+        val list = (state as? CloudDataState.Success)?.data.orEmpty()
+        val q = query.trim().lowercase()
+        if (q.isBlank()) list
+        else list.filter { prod ->
+            prod.name.lowercase().contains(q) ||
+                prod.unit.lowercase().contains(q) ||
+                formatRateCompact(prod.rate).contains(q)
+        }
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000L),
+        initialValue = emptyList()
+    )
+
     /**
-     * Persistent daily free-plan usage count.
-     * Deleting bills from History does NOT reduce this count so the 5 free bills/day limit cannot be bypassed.
+     * Persistent monthly free-plan usage count.
+     * Deleting bills from History does NOT reduce this count so the 10 free bills/month limit cannot be bypassed.
      */
-    val todayQuotaUsed: StateFlow<Int> = combine(profileState, salesSummary) { pState, summary ->
+    val monthlyQuotaUsed: StateFlow<Int> = combine(profileState, salesSummary) { pState, summary ->
         val profile = (pState as? CloudDataState.Success)?.data
-        val todayKey = currentDateKey()
-        val persistedToday = if (profile?.dailyBillDateKey == todayKey) {
-            profile.dailyBillsCreated.toInt().coerceAtLeast(0)
+        val monthKey = currentMonthKey()
+        val persistedMonthly = if (profile?.monthlyBillMonthKey == monthKey) {
+            profile.monthlyBillsCreated.toInt().coerceAtLeast(0)
         } else {
             0
         }
-        maxOf(persistedToday, summary.todayCount)
+        maxOf(persistedMonthly, summary.monthCount)
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000L),
@@ -223,6 +282,7 @@ class HipViewModel(
         if (q.isBlank()) list
         else list.filter { inv ->
             inv.customerName.lowercase().contains(q) ||
+                inv.customerPhone.lowercase().contains(q) ||
                 inv.billNumber.lowercase().contains(q) ||
                 inv.items.any { it.name.lowercase().contains(q) }
         }
@@ -232,14 +292,140 @@ class HipViewModel(
         initialValue = emptyList()
     )
 
+    val dueAutoReminders: StateFlow<List<Invoice>> = combine(profileState, invoicesState) { pState, iState ->
+        val profile = (pState as? CloudDataState.Success)?.data
+        val invoices = (iState as? CloudDataState.Success)?.data.orEmpty()
+        val intervalDays = profile?.effectiveReminderDays ?: 7
+        val due = invoices.filter { InvoiceShareUtils.isReminderDue(it, intervalDays) }
+        if (profile?.autoReminderEnabled == true && due.isNotEmpty() && !hasAutoPromptedThisSession) {
+            hasAutoPromptedThisSession = true
+            _showAutoReminderDialog.value = true
+        }
+        if (due.isEmpty() && _showAutoReminderDialog.value) {
+            _showAutoReminderDialog.value = false
+        }
+        due
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000L),
+        initialValue = emptyList()
+    )
+
+    private var activeParseJob: Job? = null
+
     init {
         viewModelScope.launch {
             repository.ensureUserProfileExists(_language.value)
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { aiParser.warmUp() }
+        }
+    }
+
+    fun openAutoReminderDialog() {
+        if (dueAutoReminders.value.isNotEmpty()) {
+            _showAutoReminderDialog.value = true
+        }
+    }
+
+    fun dismissAutoReminderDialog() {
+        _showAutoReminderDialog.value = false
+    }
+
+    fun markReminderSent(invoice: Invoice) {
+        if (invoice.id.isBlank()) return
+        if (PaymentStatus.fromCode(invoice.paymentStatus) == PaymentStatus.PAID) return
+        val today = currentDateKey()
+        viewModelScope.launch {
+            val result = repository.markReminderSent(invoice.id, today)
+            result.onSuccess {
+                if (_previewInvoice.value?.id == invoice.id) {
+                    _previewInvoice.value = _previewInvoice.value?.copy(lastReminderDateKey = today)
+                }
+            }
         }
     }
 
     fun selectTab(tab: HipTab) {
         _activeTab.value = tab
+        if (tab != HipTab.PROFILE) {
+            _showProductsPage.value = false
+        }
+    }
+
+    fun openProductsPage() {
+        _activeTab.value = HipTab.PROFILE
+        _showProductsPage.value = true
+    }
+
+    fun closeProductsPage() {
+        _showProductsPage.value = false
+        _productSearchQuery.value = ""
+    }
+
+    fun updateProductSearchQuery(query: String) {
+        _productSearchQuery.value = query
+    }
+
+    fun saveProduct(
+        productId: String?,
+        name: String,
+        rateText: String,
+        unit: String,
+        imageBase64: String,
+        onSaved: () -> Unit = {}
+    ) {
+        val strings = HipLocalization.forLanguage(_language.value)
+        val cleanName = name.trim()
+        val parsedRate = rateText.trim().toDoubleOrNull() ?: 0.0
+        if (cleanName.isBlank() || parsedRate <= 0.0) {
+            _snackbarMessage.value = strings.productValidationError
+            return
+        }
+        viewModelScope.launch {
+            _isSavingProduct.value = true
+            val result = repository.saveProduct(
+                productId = productId,
+                name = cleanName,
+                rate = parsedRate,
+                unit = unit,
+                imageBase64 = imageBase64
+            )
+            _isSavingProduct.value = false
+            result.onSuccess {
+                _snackbarMessage.value = strings.productSavedMsg
+                onSaved()
+            }.onFailure { err ->
+                _snackbarMessage.value = err.localizedMessage ?: "Failed to save product"
+            }
+        }
+    }
+
+    fun deleteProduct(productId: String) {
+        if (productId.isBlank()) return
+        val strings = HipLocalization.forLanguage(_language.value)
+        viewModelScope.launch {
+            repository.deleteProduct(productId)
+                .onSuccess {
+                    _snackbarMessage.value = strings.productDeletedMsg
+                }
+                .onFailure { err ->
+                    _snackbarMessage.value = err.localizedMessage ?: "Failed to delete product"
+                }
+        }
+    }
+
+    fun addCatalogProductToDraft(product: ShopProduct) {
+        val current = _billDraft.value
+        val existingFilled = current.items.filter { it.name.isNotBlank() || it.amount > 0.0 }
+        if (existingFilled.size >= 50) return
+        val newItem = DraftLineItem(
+            name = product.name.trim(),
+            quantityText = "1",
+            unit = product.unit.ifBlank { "pcs" },
+            rateText = formatRateCompact(product.rate)
+        )
+        _billDraft.value = current.copy(items = existingFilled + newItem)
     }
 
     fun setLanguage(newLanguage: AppLanguage) {
@@ -256,15 +442,26 @@ class HipViewModel(
         }
     }
 
+    fun toggleAutoCorrect() {
+        _autoCorrectEnabled.value = !_autoCorrectEnabled.value
+    }
+
     fun parseOrderWithAi(rawText: String = _orderInputText.value) {
         val text = rawText.trim()
         if (text.isBlank()) return
         _orderInputText.value = text
-        viewModelScope.launch {
+        val catalog = (productsState.value as? CloudDataState.Success)?.data.orEmpty()
+        activeParseJob?.cancel()
+        activeParseJob = viewModelScope.launch {
             _aiParseState.value = AiParseState.Parsing
             try {
-                val parsed = aiParser.parseOrderText(text, _language.value)
-                applyParsedBillResult(parsed, fallbackNotes = text)
+                val parsed = aiParser.parseOrderText(
+                    orderText = text,
+                    activeLanguage = _language.value,
+                    autoCorrectEnabled = _autoCorrectEnabled.value,
+                    catalogProducts = catalog
+                )
+                applyParsedBillResult(parsed, fallbackNotes = text, catalog = catalog)
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "AI order parsing timed out after fallback", e)
                 _aiParseState.value = AiParseState.Error("AI took too long to respond. Please tap Make Bill again.")
@@ -281,14 +478,21 @@ class HipViewModel(
 
     fun parseOrderAudio(audioBytes: ByteArray) {
         if (audioBytes.isEmpty()) return
-        viewModelScope.launch {
+        val catalog = (productsState.value as? CloudDataState.Success)?.data.orEmpty()
+        activeParseJob?.cancel()
+        activeParseJob = viewModelScope.launch {
             _aiParseState.value = AiParseState.Parsing
             try {
-                val parsed = aiParser.parseOrderAudio(audioBytes, _language.value)
+                val parsed = aiParser.parseOrderAudio(
+                    audioBytes = audioBytes,
+                    activeLanguage = _language.value,
+                    autoCorrectEnabled = _autoCorrectEnabled.value,
+                    catalogProducts = catalog
+                )
                 if (parsed.transcript.isNotBlank()) {
                     _orderInputText.value = parsed.transcript
                 }
-                applyParsedBillResult(parsed, fallbackNotes = parsed.transcript)
+                applyParsedBillResult(parsed, fallbackNotes = parsed.transcript, catalog = catalog)
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "AI voice audio parsing timed out after fallback", e)
                 _aiParseState.value = AiParseState.Error("Voice parsing timed out. Please tap Speak again.")
@@ -303,18 +507,83 @@ class HipViewModel(
         }
     }
 
+    private fun canCreateGstBill(): Boolean {
+        val profile = (profileState.value as? CloudDataState.Success)?.data
+        return profile?.hasGstNumber == true
+    }
+
+    private fun enrichItemsWithSavedCatalog(
+        items: List<DraftLineItem>,
+        catalog: List<ShopProduct>
+    ): List<DraftLineItem> {
+        if (catalog.isEmpty()) return items
+        return items.map { item ->
+            // Always respect a rate explicitly spoken/entered by the user
+            if (item.rate > 0.0) return@map item
+            val matched = findBestCatalogMatch(item.name, catalog) ?: return@map item
+            item.copy(
+                rateText = formatRateCompact(matched.rate),
+                unit = if (item.unit == "pcs" && matched.unit.isNotBlank()) matched.unit else item.unit
+            )
+        }
+    }
+
+    private fun findBestCatalogMatch(spokenName: String, catalog: List<ShopProduct>): ShopProduct? {
+        val normSpoken = normalizeProductKey(spokenName)
+        if (normSpoken.isBlank()) return null
+
+        // 1. Exact normalized match
+        catalog.firstOrNull { normalizeProductKey(it.name) == normSpoken }?.let { return it }
+
+        // 2. Direct containment match (e.g., "grey kapda" <-> "grey cotton kapda")
+        catalog.firstOrNull { prod ->
+            val normProd = normalizeProductKey(prod.name)
+            normProd.length >= 3 && (normProd.contains(normSpoken) || normSpoken.contains(normProd))
+        }?.let { return it }
+
+        // 3. Token overlap match
+        val spokenTokens = normSpoken.split(" ").filter { it.length >= 2 }.toSet()
+        if (spokenTokens.isEmpty()) return null
+        return catalog.maxByOrNull { prod ->
+            val prodTokens = normalizeProductKey(prod.name).split(" ").filter { it.length >= 2 }.toSet()
+            val common = spokenTokens.intersect(prodTokens).size
+            if (common == 0) 0.0 else (2.0 * common) / (spokenTokens.size + prodTokens.size)
+        }?.takeIf { prod ->
+            val prodTokens = normalizeProductKey(prod.name).split(" ").filter { it.length >= 2 }.toSet()
+            val common = spokenTokens.intersect(prodTokens).size
+            common > 0 && (2.0 * common) / (spokenTokens.size + prodTokens.size) >= 0.5
+        }
+    }
+
+    private fun normalizeProductKey(raw: String): String =
+        raw.trim()
+            .lowercase(Locale.ROOT)
+            .replace(Regex("[^\\p{L}\\p{N}\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+
+    private fun formatRateCompact(value: Double): String {
+        return if (value % 1.0 == 0.0) {
+            value.toLong().toString()
+        } else {
+            String.format(Locale.US, "%.2f", value).trimEnd('0').trimEnd('.')
+        }
+    }
+
     private fun applyParsedBillResult(
         parsed: com.example.data.ai.ParsedBillResult,
-        fallbackNotes: String
+        fallbackNotes: String,
+        catalog: List<ShopProduct> = emptyList()
     ) {
         val current = _billDraft.value
         val existingFilledItems = current.items.filter { it.name.isNotBlank() || it.amount > 0.0 }
         val isAppending = existingFilledItems.isNotEmpty()
+        val enrichedParsedItems = enrichItemsWithSavedCatalog(parsed.items, catalog)
 
         val mergedItems = if (isAppending) {
-            (existingFilledItems + parsed.items).take(50)
+            (existingFilledItems + enrichedParsedItems).take(50)
         } else {
-            parsed.items
+            enrichedParsedItems
         }
 
         val mergedCustomerName = if (isAppending) {
@@ -323,8 +592,21 @@ class HipViewModel(
             parsed.customerName.ifBlank { current.customerName }
         }
 
-        val newGst = parsed.gstPercent ?: current.gstPercent
-        val newBillType = if (newGst > 0) BillType.TAX_INVOICE else current.billType
+        val mergedCustomerPhone = if (isAppending) {
+            current.customerPhone.ifBlank { parsed.customerPhone }
+        } else {
+            parsed.customerPhone.ifBlank { current.customerPhone }
+        }
+
+        val allowGst = canCreateGstBill()
+        val newGst = if (allowGst) (parsed.gstPercent ?: current.gstPercent) else 0
+        val newBillType = if (allowGst && newGst > 0) {
+            BillType.TAX_INVOICE
+        } else if (allowGst) {
+            current.billType
+        } else {
+            BillType.ESTIMATE
+        }
 
         val updatedDiscountText = if (parsed.discountAmount != null && parsed.discountAmount > 0.0) {
             val totalDiscount = if (isAppending) {
@@ -349,6 +631,7 @@ class HipViewModel(
 
         _billDraft.value = current.copy(
             customerName = mergedCustomerName,
+            customerPhone = mergedCustomerPhone,
             billType = newBillType,
             items = mergedItems,
             gstPercent = newGst,
@@ -367,7 +650,18 @@ class HipViewModel(
         _billDraft.value = _billDraft.value.copy(customerName = name.take(120))
     }
 
+    fun updateCustomerPhone(phone: String) {
+        val cleaned = phone.filter { it.isDigit() || it == '+' || it == ' ' || it == '-' }.take(20)
+        _billDraft.value = _billDraft.value.copy(customerPhone = cleaned)
+    }
+
     fun updateBillType(billType: BillType) {
+        if (billType == BillType.TAX_INVOICE && !canCreateGstBill()) {
+            val strings = HipLocalization.forLanguage(_language.value)
+            _snackbarMessage.value = strings.gstRequiresProfileNumberMsg
+            _billDraft.value = _billDraft.value.copy(billType = BillType.ESTIMATE, gstPercent = 0)
+            return
+        }
         val current = _billDraft.value
         val updatedGst = when {
             billType == BillType.ESTIMATE -> 0
@@ -378,6 +672,12 @@ class HipViewModel(
     }
 
     fun updateGstPercent(gst: Int) {
+        if (gst > 0 && !canCreateGstBill()) {
+            val strings = HipLocalization.forLanguage(_language.value)
+            _snackbarMessage.value = strings.gstRequiresProfileNumberMsg
+            _billDraft.value = _billDraft.value.copy(billType = BillType.ESTIMATE, gstPercent = 0)
+            return
+        }
         val safeGst = if (gst in listOf(0, 5, 12, 18)) gst else 0
         val current = _billDraft.value
         _billDraft.value = current.copy(
@@ -425,7 +725,11 @@ class HipViewModel(
 
     fun clearDraft() {
         val profile = (profileState.value as? CloudDataState.Success)?.data
-        val defaultType = BillType.fromCode(profile?.defaultBillType)
+        val defaultType = if (profile?.hasGstNumber == true) {
+            BillType.fromCode(profile.defaultBillType)
+        } else {
+            BillType.ESTIMATE
+        }
         _billDraft.value = BillDraft(
             billType = defaultType,
             gstPercent = if (defaultType == BillType.TAX_INVOICE) 5 else 0
@@ -435,10 +739,10 @@ class HipViewModel(
         _draftResetVersion.value = _draftResetVersion.value + 1
     }
 
-    fun canCreateInvoiceToday(): Boolean {
+    fun canCreateInvoiceThisMonth(): Boolean {
         val profile = (profileState.value as? CloudDataState.Success)?.data
         if (profile?.proEnabled == true) return true
-        return todayQuotaUsed.value < HipFreemiumConfig.FREE_DAILY_INVOICE_LIMIT
+        return monthlyQuotaUsed.value < HipFreemiumConfig.FREE_MONTHLY_INVOICE_LIMIT
     }
 
     fun generateAndSaveInvoice() {
@@ -453,13 +757,19 @@ class HipViewModel(
             return
         }
 
-        // Modular Freemium Quota Gate (5 free invoices per day unless HIP Pro is enabled)
-        if (!canCreateInvoiceToday()) {
+        // Modular Freemium Quota Gate (10 free invoices per month unless HIP Pro is enabled)
+        if (!canCreateInvoiceThisMonth()) {
             _proModalState.value = ProModalState(visible = true, limitTriggered = true)
             return
         }
 
         val profile = (profileState.value as? CloudDataState.Success)?.data
+        val hasGst = profile?.hasGstNumber == true
+        val effectiveDraft = if (hasGst) {
+            draft
+        } else {
+            draft.copy(billType = BillType.ESTIMATE, gstPercent = 0)
+        }
         val nextSeq = (profile?.lastInvoiceSeq ?: 0L) + 1L
         val year = Calendar.getInstance().get(Calendar.YEAR)
         val billNumber = "INV-$year-${nextSeq.toString().padStart(4, '0')}"
@@ -467,7 +777,7 @@ class HipViewModel(
             ?: profile?.ownerName?.takeIf { it.isNotBlank() }
             ?: "My Shop"
         val shopUpiId = profile?.upiId?.trim().orEmpty()
-        val grandTotal = draft.grandTotal
+        val grandTotal = effectiveDraft.grandTotal
         val upiUri = UpiQrUtils.buildDynamicUpiUri(
             upiId = shopUpiId,
             shopName = shopName,
@@ -477,28 +787,29 @@ class HipViewModel(
 
         val invoice = Invoice(
             billNumber = billNumber,
-            billType = draft.billType.code,
-            customerName = draft.customerName.trim().ifBlank { "Cash Customer" },
+            billType = effectiveDraft.billType.code,
+            customerName = effectiveDraft.customerName.trim().ifBlank { "Cash Customer" },
+            customerPhone = effectiveDraft.customerPhone.trim().take(20),
             shopName = shopName,
             shopUpiId = shopUpiId,
             items = validItems,
-            subtotal = draft.subtotal,
-            gstPercent = draft.effectiveGstPercent,
-            gstAmount = draft.gstAmount,
-            discountAmount = draft.discountAmount,
+            subtotal = effectiveDraft.subtotal,
+            gstPercent = effectiveDraft.effectiveGstPercent,
+            gstAmount = effectiveDraft.gstAmount,
+            discountAmount = effectiveDraft.discountAmount,
             grandTotal = grandTotal,
             upiUri = upiUri,
             dateKey = currentDateKey(),
             monthKey = currentMonthKey(),
             paymentStatus = PaymentStatus.PENDING.code,
-            notes = draft.notes
+            notes = effectiveDraft.notes
         )
 
-        val nextDailyBillsCreated = (todayQuotaUsed.value + 1).toLong()
+        val nextMonthlyBillsCreated = (monthlyQuotaUsed.value + 1).toLong()
 
         viewModelScope.launch {
             _isSavingBill.value = true
-            val result = repository.saveInvoice(invoice, nextSeq, nextDailyBillsCreated)
+            val result = repository.saveInvoice(invoice, nextSeq, nextMonthlyBillsCreated)
             _isSavingBill.value = false
             result.onSuccess { saved ->
                 // Auto-refresh & clean home page draft immediately once final bill is generated
@@ -518,13 +829,21 @@ class HipViewModel(
         address: String,
         gstNumber: String,
         upiId: String,
-        defaultBillType: BillType
+        defaultBillType: BillType,
+        reminderIntervalDays: Int,
+        autoReminderEnabled: Boolean,
+        autoReminderChannel: AutoReminderChannel,
+        whatsappApp: WhatsAppAppPreference
     ) {
         val strings = HipLocalization.forLanguage(_language.value)
         if (shopName.isBlank() || upiId.isBlank() || !upiId.contains("@")) {
             _snackbarMessage.value = strings.shopAndUpiRequired
             return
         }
+        val cleanGst = gstNumber.trim().uppercase()
+        val safeBillType = if (cleanGst.isBlank()) BillType.ESTIMATE else defaultBillType
+        val safeReminderDays = reminderIntervalDays.coerceIn(1, 3650)
+
         viewModelScope.launch {
             _isSavingProfile.value = true
             val result = repository.saveUserProfile(
@@ -532,22 +851,39 @@ class HipViewModel(
                 ownerName = ownerName,
                 mobile = mobile,
                 address = address,
-                gstNumber = gstNumber,
+                gstNumber = cleanGst,
                 upiId = upiId,
-                defaultBillType = defaultBillType,
-                preferredLanguage = _language.value
+                defaultBillType = safeBillType,
+                preferredLanguage = _language.value,
+                reminderIntervalDays = safeReminderDays,
+                autoReminderEnabled = autoReminderEnabled,
+                autoReminderChannel = autoReminderChannel,
+                whatsappApp = whatsappApp
             )
             _isSavingProfile.value = false
             result.onSuccess {
                 _snackbarMessage.value = strings.profileSavedMsg
-                if (_billDraft.value.items.size == 1 && _billDraft.value.items.first().name.isBlank()) {
+                if (cleanGst.isBlank()) {
                     _billDraft.value = _billDraft.value.copy(
-                        billType = defaultBillType,
-                        gstPercent = if (defaultBillType == BillType.TAX_INVOICE) 5 else 0
+                        billType = BillType.ESTIMATE,
+                        gstPercent = 0
+                    )
+                } else if (_billDraft.value.items.size == 1 && _billDraft.value.items.first().name.isBlank()) {
+                    _billDraft.value = _billDraft.value.copy(
+                        billType = safeBillType,
+                        gstPercent = if (safeBillType == BillType.TAX_INVOICE) 5 else 0
                     )
                 }
             }.onFailure { err ->
                 _snackbarMessage.value = err.localizedMessage ?: "Failed to save shop profile"
+            }
+        }
+    }
+
+    fun updateShopWhatsAppApp(preference: WhatsAppAppPreference) {
+        viewModelScope.launch {
+            repository.updateShopWhatsAppApp(preference).onFailure { err ->
+                _snackbarMessage.value = err.localizedMessage ?: "Failed to update WhatsApp preference"
             }
         }
     }
@@ -564,16 +900,25 @@ class HipViewModel(
         }
     }
 
-    fun togglePaymentStatus(invoice: Invoice) {
+    /**
+     * Irreversible transition: once a bill is marked PAID, it can NEVER revert back to PENDING.
+     */
+    fun markInvoiceAsPaid(invoice: Invoice) {
         if (invoice.id.isBlank()) return
-        val next = if (PaymentStatus.fromCode(invoice.paymentStatus) == PaymentStatus.PAID) {
-            PaymentStatus.PENDING
-        } else {
-            PaymentStatus.PAID
+        val strings = HipLocalization.forLanguage(_language.value)
+        if (PaymentStatus.fromCode(invoice.paymentStatus) == PaymentStatus.PAID) {
+            _snackbarMessage.value = strings.alreadyPaidLockedMsg
+            return
         }
         viewModelScope.launch {
-            val result = repository.togglePaymentStatus(invoice.id, next)
-            result.onFailure { err ->
+            val result = repository.markInvoicePaid(invoice.id)
+            result.onSuccess {
+                if (_previewInvoice.value?.id == invoice.id) {
+                    _previewInvoice.value = _previewInvoice.value?.copy(
+                        paymentStatus = PaymentStatus.PAID.code
+                    )
+                }
+            }.onFailure { err ->
                 _snackbarMessage.value = err.localizedMessage ?: "Failed to update payment status"
             }
         }

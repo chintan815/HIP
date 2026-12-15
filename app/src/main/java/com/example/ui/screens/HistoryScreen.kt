@@ -21,16 +21,23 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Sms
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -56,6 +63,7 @@ import com.example.data.model.BillType
 import com.example.data.model.Invoice
 import com.example.data.model.PaymentStatus
 import com.example.data.model.UserProfile
+import com.example.ui.theme.AmberPro
 import com.example.ui.theme.AmberProContainer
 import com.example.ui.theme.AmountMediumStyle
 import com.example.ui.theme.AmountSmallStyle
@@ -84,10 +92,19 @@ fun HistoryScreen(
     searchQuery: String,
     onSearchQueryChanged: (String) -> Unit,
     onInvoiceClick: (Invoice) -> Unit,
-    onDeleteInvoice: (String) -> Unit
+    onDeleteInvoice: (String) -> Unit,
+    onReminderSent: (Invoice) -> Unit,
+    onOpenAutoReminderQueue: () -> Unit,
+    onShowMessage: (String) -> Unit
 ) {
     val context = LocalContext.current
     var pendingDeleteId by remember { mutableStateOf<String?>(null) }
+    var showDueOnly by remember { mutableStateOf(false) }
+    val reminderIntervalDays = profile?.effectiveReminderDays ?: 7
+    val dueInvoices = remember(filteredInvoices, reminderIntervalDays) {
+        filteredInvoices.filter { InvoiceShareUtils.isReminderDue(it, reminderIntervalDays) }
+    }
+    val displayedInvoices = if (showDueOnly) dueInvoices else filteredInvoices
 
     if (pendingDeleteId != null) {
         AlertDialog(
@@ -172,6 +189,89 @@ fun HistoryScreen(
                 )
             }
 
+            // Pending Payment Reminders Due Alert Banner (driven by shop owner's custom reminder schedule)
+            if (dueInvoices.isNotEmpty() || showDueOnly) {
+                item(key = "reminders_due_banner") {
+                    Card(
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(containerColor = AmberProContainer),
+                        border = BorderStroke(1.dp, AmberPro.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("history_reminders_due_banner")
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.NotificationsActive,
+                                    contentDescription = null,
+                                    tint = OnAmberProContainer,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Text(
+                                    text = String.format(
+                                        strings.pendingRemindersDueBanner,
+                                        dueInvoices.size,
+                                        reminderIntervalDays
+                                    ),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = OnAmberProContainer,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (dueInvoices.isNotEmpty()) {
+                                    Button(
+                                        onClick = onOpenAutoReminderQueue,
+                                        colors = ButtonDefaults.buttonColors(containerColor = RoyalBluePrimary),
+                                        shape = RoundedCornerShape(10.dp),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(38.dp)
+                                            .testTag("open_auto_reminder_queue_button")
+                                    ) {
+                                        Text(
+                                            text = strings.openAutoQueueBtn,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = Color.White,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                TextButton(
+                                    onClick = { showDueOnly = !showDueOnly },
+                                    modifier = Modifier.testTag("toggle_due_reminders_filter")
+                                ) {
+                                    Text(
+                                        text = if (showDueOnly) strings.reminderShowAll else strings.reminderDueFilterOnly,
+                                        color = RoyalBluePrimary,
+                                        fontWeight = FontWeight.Bold,
+                                        style = MaterialTheme.typography.labelMedium
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             when (invoicesState) {
                 is CloudDataState.Loading -> {
                     item(key = "loading") {
@@ -204,7 +304,7 @@ fun HistoryScreen(
                 }
 
                 is CloudDataState.Success -> {
-                    if (filteredInvoices.isEmpty()) {
+                    if (displayedInvoices.isEmpty()) {
                         item(key = "empty") {
                             Card(
                                 shape = RoundedCornerShape(20.dp),
@@ -249,14 +349,26 @@ fun HistoryScreen(
                             }
                         }
                     } else {
-                        items(filteredInvoices, key = { it.id.ifBlank { it.billNumber } }) { invoice ->
+                        items(displayedInvoices, key = { it.id.ifBlank { it.billNumber } }) { invoice ->
                             InvoiceHistoryCard(
                                 invoice = invoice,
+                                reminderIntervalDays = reminderIntervalDays,
                                 strings = strings,
                                 onClick = { onInvoiceClick(invoice) },
                                 onShareWhatsApp = {
-                                    val msg = InvoiceShareUtils.buildWhatsAppMessage(invoice, profile, strings)
-                                    InvoiceShareUtils.shareOnWhatsApp(context, msg)
+                                    InvoiceShareUtils.shareInvoiceOnWhatsApp(context, invoice, profile, strings)
+                                },
+                                onSendWhatsAppReminder = {
+                                    InvoiceShareUtils.sendPendingReminderViaWhatsApp(context, invoice, profile, strings)
+                                    onReminderSent(invoice)
+                                },
+                                onSendSmsReminder = {
+                                    val opened = InvoiceShareUtils.sendPendingReminderViaSms(context, invoice, profile, strings)
+                                    if (opened) {
+                                        onReminderSent(invoice)
+                                    } else {
+                                        onShowMessage(strings.smsAppMissingMsg)
+                                    }
                                 },
                                 onDeleteClick = { pendingDeleteId = invoice.id }
                             )
@@ -312,18 +424,27 @@ private fun SalesKpiCard(
 @Composable
 private fun InvoiceHistoryCard(
     invoice: Invoice,
+    reminderIntervalDays: Int,
     strings: HipStrings,
     onClick: () -> Unit,
     onShareWhatsApp: () -> Unit,
+    onSendWhatsAppReminder: () -> Unit,
+    onSendSmsReminder: () -> Unit,
     onDeleteClick: () -> Unit
 ) {
     val isPaid = PaymentStatus.fromCode(invoice.paymentStatus) == PaymentStatus.PAID
     val isGst = BillType.fromCode(invoice.billType) == BillType.TAX_INVOICE
+    val pendingDays = remember(invoice.dateKey) { InvoiceShareUtils.daysSinceDateKey(invoice.dateKey) }
+    val reminderDue = !isPaid && InvoiceShareUtils.isReminderDue(invoice, reminderIntervalDays)
+    val remindedToday = !isPaid && InvoiceShareUtils.wasRemindedToday(invoice)
 
     Card(
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = Color.White),
-        border = BorderStroke(1.dp, BorderHairline),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (reminderDue) AmberPro.copy(alpha = 0.7f) else BorderHairline
+        ),
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
@@ -349,9 +470,16 @@ private fun InvoiceHistoryCard(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "${invoice.billNumber} • ${invoice.dateKey}",
+                        text = buildString {
+                            append("${invoice.billNumber} • ${invoice.dateKey}")
+                            if (invoice.customerPhone.isNotBlank()) {
+                                append(" • ${invoice.customerPhone}")
+                            }
+                        },
                         style = AmountSmallStyle,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
                 Spacer(Modifier.width(8.dp))
@@ -367,18 +495,35 @@ private fun InvoiceHistoryCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
                     Surface(
                         shape = RoundedCornerShape(50),
                         color = if (isPaid) EmeraldContainer else AmberProContainer
                     ) {
-                        Text(
-                            text = if (isPaid) strings.statusPaid else strings.statusPending,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (isPaid) OnEmeraldContainer else OnAmberProContainer,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            if (isPaid) {
+                                Icon(
+                                    imageVector = Icons.Filled.Lock,
+                                    contentDescription = null,
+                                    tint = OnEmeraldContainer,
+                                    modifier = Modifier.size(11.dp)
+                                )
+                            }
+                            Text(
+                                text = if (isPaid) strings.statusPaid else strings.statusPending,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isPaid) OnEmeraldContainer else OnAmberProContainer,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
                     Surface(
                         shape = RoundedCornerShape(50),
@@ -390,6 +535,35 @@ private fun InvoiceHistoryCard(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                         )
+                    }
+                    if (reminderDue) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = ErrorContainerLight
+                        ) {
+                            Text(
+                                text = String.format(strings.reminderDueBadge, pendingDays),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = OnErrorContainerLight,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                            )
+                        }
+                    } else if (remindedToday) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = EmeraldContainer
+                        ) {
+                            Text(
+                                text = strings.reminderSentTodayBadge,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = OnEmeraldContainer,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                            )
+                        }
                     }
                 }
 
@@ -414,6 +588,68 @@ private fun InvoiceHistoryCard(
                             contentDescription = strings.deleteBtn,
                             tint = ErrorCrimson,
                             modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+
+            // Quick Pending Payment Reminder buttons directly on unpaid bills
+            if (!isPaid) {
+                HorizontalDivider(color = BorderHairline.copy(alpha = 0.7f))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = onSendWhatsAppReminder,
+                        colors = ButtonDefaults.buttonColors(containerColor = EmeraldAction),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(40.dp)
+                            .testTag("history_wa_reminder_${invoice.billNumber}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Share,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = strings.sendWhatsappReminderBtn,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onSendSmsReminder,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, RoyalBluePrimary.copy(alpha = 0.55f)),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(40.dp)
+                            .testTag("history_sms_reminder_${invoice.billNumber}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Sms,
+                            contentDescription = null,
+                            tint = RoyalBluePrimary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = strings.sendSmsReminderBtn,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = RoyalBluePrimary,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }

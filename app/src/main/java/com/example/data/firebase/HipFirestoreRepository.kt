@@ -3,11 +3,14 @@ package com.example.data.firebase
 import android.content.Context
 import com.example.R
 import com.example.data.model.AppLanguage
+import com.example.data.model.AutoReminderChannel
 import com.example.data.model.BillType
 import com.example.data.model.Invoice
 import com.example.data.model.InvoiceItem
 import com.example.data.model.PaymentStatus
+import com.example.data.model.ShopProduct
 import com.example.data.model.UserProfile
+import com.example.data.model.WhatsAppAppPreference
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.DocumentSnapshot
@@ -97,6 +100,33 @@ class HipFirestoreRepository(private val db: FirebaseFirestore) {
         )
     }
 
+    fun observeProducts(): Flow<List<ShopProduct>> = flow {
+        val uid = requireUserId()
+        val path = "users/$uid/products"
+        emitAll(
+            db.collection("users").document(uid).collection("products")
+                .orderBy("name", Query.Direction.ASCENDING)
+                .snapshots()
+                .map { snapshot ->
+                    snapshot.toObjects(
+                        ShopProduct::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    )
+                }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val exceptionToLog = firestoreError ?: (error as? Exception)
+                    if (exceptionToLog != null && auth.currentUser?.uid == uid) {
+                        handleFirestoreError(exceptionToLog, OperationType.LIST, path)
+                    }
+                    throw error
+                }
+        )
+    }
+
     suspend fun ensureUserProfileExists(defaultLanguage: AppLanguage): Result<Unit> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}"
         return try {
@@ -115,6 +145,10 @@ class HipFirestoreRepository(private val db: FirebaseFirestore) {
                     "upiId" to "",
                     "defaultBillType" to BillType.ESTIMATE.code,
                     "preferredLanguage" to defaultLanguage.code,
+                    "reminderIntervalDays" to 7,
+                    "autoReminderEnabled" to true,
+                    "autoReminderChannel" to AutoReminderChannel.WHATSAPP.code,
+                    "whatsappApp" to WhatsAppAppPreference.ASK.code,
                     "proEnabled" to false,
                     "proPlanId" to "",
                     "proPaymentId" to "",
@@ -122,6 +156,8 @@ class HipFirestoreRepository(private val db: FirebaseFirestore) {
                     "lastInvoiceSeq" to 0L,
                     "dailyBillDateKey" to "",
                     "dailyBillsCreated" to 0L,
+                    "monthlyBillMonthKey" to "",
+                    "monthlyBillsCreated" to 0L,
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
@@ -144,7 +180,11 @@ class HipFirestoreRepository(private val db: FirebaseFirestore) {
         gstNumber: String,
         upiId: String,
         defaultBillType: BillType,
-        preferredLanguage: AppLanguage
+        preferredLanguage: AppLanguage,
+        reminderIntervalDays: Int,
+        autoReminderEnabled: Boolean,
+        autoReminderChannel: AutoReminderChannel,
+        whatsappApp: WhatsAppAppPreference
     ): Result<Unit> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}"
         return try {
@@ -158,6 +198,8 @@ class HipFirestoreRepository(private val db: FirebaseFirestore) {
             val safeAddress = address.trim().take(300)
             val safeGst = gstNumber.trim().uppercase().take(25)
             val safeUpi = upiId.trim().take(100)
+            val safeDefaultBillType = if (safeGst.isBlank()) BillType.ESTIMATE else defaultBillType
+            val safeReminderDays = reminderIntervalDays.coerceIn(1, 3650)
 
             val snap = docRef.get().await()
             if (snap.exists()) {
@@ -168,8 +210,12 @@ class HipFirestoreRepository(private val db: FirebaseFirestore) {
                     "address" to safeAddress,
                     "gstNumber" to safeGst,
                     "upiId" to safeUpi,
-                    "defaultBillType" to defaultBillType.code,
+                    "defaultBillType" to safeDefaultBillType.code,
                     "preferredLanguage" to preferredLanguage.code,
+                    "reminderIntervalDays" to safeReminderDays,
+                    "autoReminderEnabled" to autoReminderEnabled,
+                    "autoReminderChannel" to autoReminderChannel.code,
+                    "whatsappApp" to whatsappApp.code,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
                 docRef.update(updateMap).await()
@@ -182,8 +228,12 @@ class HipFirestoreRepository(private val db: FirebaseFirestore) {
                     "address" to safeAddress,
                     "gstNumber" to safeGst,
                     "upiId" to safeUpi,
-                    "defaultBillType" to defaultBillType.code,
+                    "defaultBillType" to safeDefaultBillType.code,
                     "preferredLanguage" to preferredLanguage.code,
+                    "reminderIntervalDays" to safeReminderDays,
+                    "autoReminderEnabled" to autoReminderEnabled,
+                    "autoReminderChannel" to autoReminderChannel.code,
+                    "whatsappApp" to whatsappApp.code,
                     "proEnabled" to false,
                     "proPlanId" to "",
                     "proPaymentId" to "",
@@ -191,6 +241,8 @@ class HipFirestoreRepository(private val db: FirebaseFirestore) {
                     "lastInvoiceSeq" to 0L,
                     "dailyBillDateKey" to "",
                     "dailyBillsCreated" to 0L,
+                    "monthlyBillMonthKey" to "",
+                    "monthlyBillsCreated" to 0L,
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
@@ -222,6 +274,31 @@ class HipFirestoreRepository(private val db: FirebaseFirestore) {
             } else {
                 ensureUserProfileExists(language).getOrThrow()
             }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun updateShopWhatsAppApp(preference: WhatsAppAppPreference): Result<Unit> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}"
+        return try {
+            val uid = requireUserId()
+            val docRef = db.collection("users").document(uid)
+            docPath = docRef.path
+            val snap = docRef.get().await()
+            if (!snap.exists()) {
+                ensureUserProfileExists(AppLanguage.EN).getOrThrow()
+            }
+            docRef.update(
+                mapOf(
+                    "whatsappApp" to preference.code,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -279,7 +356,7 @@ class HipFirestoreRepository(private val db: FirebaseFirestore) {
     suspend fun saveInvoice(
         invoice: Invoice,
         nextSequence: Long,
-        nextDailyBillsCreated: Long
+        nextMonthlyBillsCreated: Long
     ): Result<Invoice> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/invoices"
         return try {
@@ -296,9 +373,10 @@ class HipFirestoreRepository(private val db: FirebaseFirestore) {
             val safeGst = if (invoice.gstPercent in listOf(0, 5, 12, 18)) invoice.gstPercent else 0
             val payload = mapOf(
                 "userId" to uid,
-                "billNumber" to invoice.billNumber.trim().take(40).ifBlank { "HIP-0001" },
+                "billNumber" to invoice.billNumber.trim().take(40).ifBlank { "INV-0001" },
                 "billType" to BillType.fromCode(invoice.billType).code,
                 "customerName" to invoice.customerName.trim().take(120).ifBlank { "Walk-in Customer" },
+                "customerPhone" to invoice.customerPhone.filter { it.isDigit() || it == '+' || it == ' ' }.trim().take(20),
                 "shopName" to invoice.shopName.trim().take(100),
                 "shopUpiId" to invoice.shopUpiId.trim().take(100),
                 "items" to safeItems,
@@ -311,6 +389,7 @@ class HipFirestoreRepository(private val db: FirebaseFirestore) {
                 "dateKey" to invoice.dateKey,
                 "monthKey" to invoice.monthKey,
                 "paymentStatus" to PaymentStatus.fromCode(invoice.paymentStatus).code,
+                "lastReminderDateKey" to "",
                 "notes" to invoice.notes.trim().take(300),
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
@@ -318,22 +397,22 @@ class HipFirestoreRepository(private val db: FirebaseFirestore) {
 
             invoiceRef.set(payload).await()
 
-            // Increment sequence & persistent daily quota counters on user profile (never decremented on delete)
+            // Increment sequence & persistent monthly quota counter on user profile (never decremented on delete)
             val userSnap = userDocRef.get().await()
             if (userSnap.exists()) {
-                val existingDateKey = userSnap.getString("dailyBillDateKey").orEmpty()
-                val existingDailyCount = userSnap.getLong("dailyBillsCreated") ?: 0L
-                val safeDailyCount = if (existingDateKey == invoice.dateKey) {
-                    maxOf(existingDailyCount + 1L, nextDailyBillsCreated)
+                val existingMonthKey = userSnap.getString("monthlyBillMonthKey").orEmpty()
+                val existingMonthlyCount = userSnap.getLong("monthlyBillsCreated") ?: 0L
+                val safeMonthlyCount = if (existingMonthKey == invoice.monthKey) {
+                    maxOf(existingMonthlyCount + 1L, nextMonthlyBillsCreated)
                 } else {
-                    maxOf(1L, nextDailyBillsCreated)
+                    maxOf(1L, nextMonthlyBillsCreated)
                 }.coerceIn(1L, 100_000L)
 
                 userDocRef.update(
                     mapOf(
                         "lastInvoiceSeq" to nextSequence.coerceIn(0L, 10_000_000L),
-                        "dailyBillDateKey" to invoice.dateKey,
-                        "dailyBillsCreated" to safeDailyCount,
+                        "monthlyBillMonthKey" to invoice.monthKey,
+                        "monthlyBillsCreated" to safeMonthlyCount,
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
                 ).await()
@@ -348,7 +427,7 @@ class HipFirestoreRepository(private val db: FirebaseFirestore) {
         }
     }
 
-    suspend fun togglePaymentStatus(invoiceId: String, newStatus: PaymentStatus): Result<Unit> {
+    suspend fun markInvoicePaid(invoiceId: String): Result<Unit> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/invoices/$invoiceId"
         return try {
             val uid = requireUserId()
@@ -357,7 +436,34 @@ class HipFirestoreRepository(private val db: FirebaseFirestore) {
             docPath = docRef.path
             docRef.update(
                 mapOf(
-                    "paymentStatus" to newStatus.code,
+                    "paymentStatus" to PaymentStatus.PAID.code,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun markReminderSent(invoiceId: String, dateKey: String): Result<Unit> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/invoices/$invoiceId"
+        return try {
+            val uid = requireUserId()
+            require(invoiceId.isNotBlank()) { "Invoice ID cannot be blank" }
+            val safeDateKey = if (Regex("^[0-9]{4}-[0-9]{2}-[0-9]{2}$").matches(dateKey)) {
+                dateKey
+            } else {
+                ""
+            }
+            val docRef = db.collection("users").document(uid).collection("invoices").document(invoiceId)
+            docPath = docRef.path
+            docRef.update(
+                mapOf(
+                    "lastReminderDateKey" to safeDateKey,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
@@ -376,6 +482,74 @@ class HipFirestoreRepository(private val db: FirebaseFirestore) {
             val uid = requireUserId()
             require(invoiceId.isNotBlank()) { "Invoice ID cannot be blank" }
             val docRef = db.collection("users").document(uid).collection("invoices").document(invoiceId)
+            docPath = docRef.path
+            docRef.delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun saveProduct(
+        productId: String?,
+        name: String,
+        rate: Double,
+        unit: String,
+        imageBase64: String
+    ): Result<Unit> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/products"
+        return try {
+            val uid = requireUserId()
+            val safeName = name.trim().take(80)
+            require(safeName.isNotEmpty()) { "Product name is required" }
+            val safeRate = rate.coerceIn(0.01, 100_000_000.0)
+            val safeUnit = unit.trim().ifBlank { "pcs" }.take(20)
+            val safeImage = imageBase64.trim().take(120_000)
+
+            val productsCol = db.collection("users").document(uid).collection("products")
+            if (productId.isNullOrBlank()) {
+                val docRef = productsCol.document()
+                docPath = docRef.path
+                val createPayload = mapOf(
+                    "userId" to uid,
+                    "name" to safeName,
+                    "rate" to safeRate,
+                    "unit" to safeUnit,
+                    "imageBase64" to safeImage,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                docRef.set(createPayload).await()
+            } else {
+                val docRef = productsCol.document(productId)
+                docPath = docRef.path
+                val updatePayload = mapOf(
+                    "name" to safeName,
+                    "rate" to safeRate,
+                    "unit" to safeUnit,
+                    "imageBase64" to safeImage,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                docRef.update(updatePayload).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteProduct(productId: String): Result<Unit> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/products/$productId"
+        return try {
+            val uid = requireUserId()
+            require(productId.isNotBlank()) { "Product ID cannot be blank" }
+            val docRef = db.collection("users").document(uid).collection("products").document(productId)
             docPath = docRef.path
             docRef.delete().await()
             Result.success(Unit)

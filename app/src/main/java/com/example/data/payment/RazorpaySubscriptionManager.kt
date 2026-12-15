@@ -1,6 +1,7 @@
 package com.example.data.payment
 
 import android.app.Activity
+import android.content.Context
 import android.util.Log
 import com.example.BuildConfig
 import com.razorpay.Checkout
@@ -24,14 +25,14 @@ enum class SubscriptionPlan(
 ) {
     MONTHLY(
         id = "hip_pro_monthly",
-        priceInr = 199,
-        amountPaise = 19900,
+        priceInr = 99,
+        amountPaise = 9900,
         durationDays = 30
     ),
     YEARLY(
         id = "hip_pro_yearly",
-        priceInr = 1999,
-        amountPaise = 199900,
+        priceInr = 999,
+        amountPaise = 99900,
         durationDays = 365
     );
 
@@ -77,6 +78,27 @@ object RazorpaySubscriptionManager {
     @Volatile
     private var pendingPlan: SubscriptionPlan = SubscriptionPlan.MONTHLY
 
+    @Volatile
+    private var sdkInitialized: Boolean = false
+
+    private fun ensureSdkInitialized(context: Context) {
+        if (sdkInitialized) return
+        val appContext = context.applicationContext
+        runCatching {
+            val appInitClass = Class.forName("androidx.startup.AppInitializer")
+            val getInstance = appInitClass.getMethod("getInstance", Context::class.java)
+            val appInitializer = getInstance.invoke(null, appContext)
+            val initComponent = appInitClass.getMethod("initializeComponent", Class::class.java)
+            listOf("com.razorpay.CoreInitializer", "com.razorpay.RazorpayInitializer").forEach { name ->
+                runCatching {
+                    val initClass = Class.forName(name)
+                    initComponent.invoke(appInitializer, initClass)
+                }
+            }
+        }
+        sdkInitialized = true
+    }
+
     fun isKeyConfigured(): Boolean {
         val key = BuildConfig.RAZORPAY_KEY_ID.trim()
         if (key.isBlank() || key == PLACEHOLDER_KEY) return false
@@ -103,12 +125,13 @@ object RazorpaySubscriptionManager {
         pendingPlan = plan
 
         return try {
+            ensureSdkInitialized(activity)
             val checkout = Checkout()
             checkout.setKeyID(keyId)
 
             val description = when (plan) {
-                SubscriptionPlan.MONTHLY -> "HIP Pro Monthly Subscription (₹199/month)"
-                SubscriptionPlan.YEARLY -> "HIP Pro Yearly Subscription (₹1,999/year)"
+                SubscriptionPlan.MONTHLY -> "HIP Pro Monthly Subscription (₹99/month)"
+                SubscriptionPlan.YEARLY -> "HIP Pro Yearly Subscription (₹999/year)"
             }
 
             val options = JSONObject().apply {

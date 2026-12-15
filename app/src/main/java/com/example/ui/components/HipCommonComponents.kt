@@ -393,6 +393,7 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
 @Composable
 fun HipProUpgradeModal(
     strings: HipStrings,
+    activeLanguage: AppLanguage,
     userId: String?,
     userDisplayName: String?,
     userEmail: String?,
@@ -402,7 +403,7 @@ fun HipProUpgradeModal(
     proPlanId: String,
     proPaymentId: String,
     proValidUntilKey: String,
-    todayBillCount: Int,
+    monthlyBillCount: Int,
     limitTriggered: Boolean,
     onShowMessage: (String) -> Unit,
     onDismiss: () -> Unit
@@ -414,8 +415,18 @@ fun HipProUpgradeModal(
             SubscriptionPlan.fromId(proPlanId) ?: SubscriptionPlan.MONTHLY
         )
     }
+    var activeLegalPage by remember { mutableStateOf<LegalPolicyPage?>(null) }
     val isRazorpayConfigured = remember { RazorpaySubscriptionManager.isKeyConfigured() }
     val isRazorpayTestMode = remember { RazorpaySubscriptionManager.isTestMode() }
+
+    if (activeLegalPage != null) {
+        LegalPolicyModal(
+            initialPage = activeLegalPage!!,
+            strings = strings,
+            activeLanguage = activeLanguage,
+            onDismiss = { activeLegalPage = null }
+        )
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -561,7 +572,7 @@ fun HipProUpgradeModal(
                                     }
                                     "${strings.proActiveBadge} • $activePlanLabel"
                                 } else {
-                                    String.format(strings.freeQuotaBanner, todayBillCount)
+                                    String.format(strings.freeQuotaBanner, monthlyBillCount)
                                 },
                                 style = MaterialTheme.typography.labelLarge,
                                 color = if (proEnabled) OnEmeraldContainer else OnAmberProContainer,
@@ -584,7 +595,7 @@ fun HipProUpgradeModal(
                         }
                     }
 
-                    // Subscription Plan Selector (Monthly ₹199 vs Yearly ₹1,999)
+                    // Subscription Plan Selector (Monthly ₹99 vs Yearly ₹999)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -685,6 +696,11 @@ fun HipProUpgradeModal(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center,
                         modifier = Modifier.fillMaxWidth()
+                    )
+
+                    LegalPolicyFooterLinks(
+                        strings = strings,
+                        onOpenPage = { activeLegalPage = it }
                     )
 
                     if (!isRazorpayConfigured) {

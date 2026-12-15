@@ -37,13 +37,23 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.AutoFixHigh
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Inventory2
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.QrCode2
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Storefront
 import androidx.compose.material3.Button
@@ -90,9 +100,16 @@ import com.example.data.model.AppLanguage
 import com.example.data.model.BillDraft
 import com.example.data.model.BillType
 import com.example.data.model.COMMON_UNITS
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.example.data.model.DraftLineItem
 import com.example.data.model.GST_SLABS
+import com.example.data.model.ShopProduct
 import com.example.data.model.UserProfile
+import com.example.util.ProductImageUtils
 import com.example.ui.theme.AmberPro
 import com.example.ui.theme.AmberProContainer
 import com.example.ui.theme.AmountDisplayStyle
@@ -122,18 +139,23 @@ fun CreateBillScreen(
     draftResetVersion: Int,
     orderInputText: String,
     aiParseState: AiParseState,
+    autoCorrectEnabled: Boolean,
     isSavingBill: Boolean,
-    todayBillCount: Int,
+    monthlyBillCount: Int,
+    catalogProducts: List<ShopProduct>,
     onOpenProfileSetup: () -> Unit,
     onOpenProModal: () -> Unit,
+    onToggleAutoCorrect: () -> Unit,
     onOrderInputChanged: (String) -> Unit,
     onParseWithAi: (String) -> Unit,
     onParseAudioWithAi: (ByteArray) -> Unit,
     onCustomerNameChanged: (String) -> Unit,
+    onCustomerPhoneChanged: (String) -> Unit,
     onBillTypeChanged: (BillType) -> Unit,
     onGstChanged: (Int) -> Unit,
     onDiscountChanged: (String) -> Unit,
     onAddItem: () -> Unit,
+    onAddCatalogProduct: (ShopProduct) -> Unit,
     onRemoveItem: (String) -> Unit,
     onUpdateItem: (String, String?, String?, String?, String?) -> Unit,
     onClearDraft: () -> Unit,
@@ -145,8 +167,21 @@ fun CreateBillScreen(
     var voiceError by remember { mutableStateOf<String?>(null) }
     var micLevel by remember { mutableFloatStateOf(0f) }
     var recordingSeconds by remember { mutableIntStateOf(0) }
+    var showCatalogPicker by remember { mutableStateOf(false) }
     val hasExistingItems = remember(draft.items) {
         draft.items.any { it.name.isNotBlank() || it.amount > 0.0 }
+    }
+
+    if (showCatalogPicker && catalogProducts.isNotEmpty()) {
+        QuickCatalogPickerDialog(
+            strings = strings,
+            products = catalogProducts,
+            onSelectProduct = { prod ->
+                onAddCatalogProduct(prod)
+                showCatalogPicker = false
+            },
+            onDismiss = { showCatalogPicker = false }
+        )
     }
 
     LaunchedEffect(draftResetVersion) {
@@ -157,10 +192,12 @@ fun CreateBillScreen(
     val audioRecorder = remember(context) { VoiceAudioRecorder(context) }
 
     DisposableEffect(audioRecorder) {
-        onDispose { audioRecorder.cancelAndRelease() }
+        onDispose {
+            audioRecorder.cancelAndRelease()
+        }
     }
 
-    // Live amplitude & elapsed timer loop while recording
+    // Live amplitude & elapsed timer loop while recording audio
     LaunchedEffect(isRecording) {
         if (!isRecording) {
             micLevel = 0f
@@ -179,11 +216,11 @@ fun CreateBillScreen(
                 }
                 break
             }
-            delay(120L)
+            delay(100L)
         }
     }
 
-    // Optional native Android voice keyboard launcher for the fallback text box
+    // Optional native Android voice keyboard launcher only if hardware audio recorder fails
     val systemVoiceLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -207,12 +244,12 @@ fun CreateBillScreen(
         if (startRes.isSuccess) {
             isRecording = true
         } else {
-            // If hardware MediaRecorder fails on an unusual device, launch Android's built-in voice dialog
             try {
                 systemVoiceLauncher.launch(
                     VoiceAudioRecorder.buildSystemVoiceIntent(activeLanguage, strings.listeningNow)
                 )
             } catch (_: Exception) {
+                isRecording = false
                 voiceError = strings.speechUnavailableMsg
             }
         }
@@ -321,12 +358,14 @@ fun CreateBillScreen(
                 strings = strings,
                 isListening = isRecording,
                 hasExistingItems = hasExistingItems,
+                autoCorrectEnabled = autoCorrectEnabled,
                 recordingSeconds = recordingSeconds,
                 micLevel = micLevel,
                 aiParseState = aiParseState,
                 voiceError = voiceError,
                 orderInputText = orderInputText,
                 onMicClick = ::toggleMicrophone,
+                onToggleAutoCorrect = onToggleAutoCorrect,
                 onOrderInputChanged = onOrderInputChanged,
                 onParseClick = { onParseWithAi(orderInputText) },
                 onTrySampleClick = {
@@ -368,14 +407,16 @@ fun CreateBillScreen(
                         }
                     }
 
-                    // Bill Type Toggle: Estimate / Kaccha Bill vs Tax Invoice (GST)
+                    // Bill Type Toggle: Estimate / Kaccha Bill vs Tax Invoice (GST - only if GSTIN is saved in Profile)
+                    val hasGstNumber = profile?.hasGstNumber == true
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         BillTypeChip(
                             label = strings.estimateKaccha,
-                            selected = draft.billType == BillType.ESTIMATE,
+                            selected = !hasGstNumber || draft.billType == BillType.ESTIMATE,
+                            locked = false,
                             onClick = { onBillTypeChanged(BillType.ESTIMATE) },
                             modifier = Modifier
                                 .weight(1f)
@@ -383,12 +424,39 @@ fun CreateBillScreen(
                         )
                         BillTypeChip(
                             label = strings.taxInvoiceGst,
-                            selected = draft.billType == BillType.TAX_INVOICE,
+                            selected = hasGstNumber && draft.billType == BillType.TAX_INVOICE,
+                            locked = !hasGstNumber,
                             onClick = { onBillTypeChanged(BillType.TAX_INVOICE) },
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("bill_type_tax")
                         )
+                    }
+
+                    if (!hasGstNumber) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f))
+                                .clickable(onClick = onOpenProfileSetup)
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Lock,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = strings.gstLockedHint,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
                     }
 
                     // Customer Name Input
@@ -409,6 +477,27 @@ fun CreateBillScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("customer_name_input")
+                    )
+
+                    // Customer Mobile / WhatsApp Number Input
+                    OutlinedTextField(
+                        value = draft.customerPhone,
+                        onValueChange = onCustomerPhoneChanged,
+                        label = { Text(strings.customerPhoneLabel) },
+                        placeholder = { Text(strings.customerPhonePlaceholder) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Filled.Phone,
+                                contentDescription = null,
+                                tint = EmeraldAction
+                            )
+                        },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("customer_phone_input")
                     )
 
                     // Editable Item Rows
@@ -488,9 +577,36 @@ fun CreateBillScreen(
                         }
                     }
 
+                    if (catalogProducts.isNotEmpty()) {
+                        OutlinedButton(
+                            onClick = { showCatalogPicker = true },
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, EmeraldAction.copy(alpha = 0.5f)),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(46.dp)
+                                .testTag("pick_from_catalog_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Inventory2,
+                                contentDescription = null,
+                                tint = EmeraldAction,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "${strings.catalogPickerTitle} (${catalogProducts.size})",
+                                color = OnEmeraldContainer,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1
+                            )
+                        }
+                    }
+
                     HorizontalDivider(color = BorderHairline)
 
-                    // GST Slabs (0%, 5%, 12%, 18%)
+                    // GST Slabs (0%, 5%, 12%, 18%) — 5%/12%/18% locked unless shop GST Number is configured
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
                             text = strings.gstSlabLabel,
@@ -502,9 +618,11 @@ fun CreateBillScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             GST_SLABS.forEach { slab ->
-                                val selected = draft.effectiveGstPercent == slab
+                                val slabAllowed = slab == 0 || hasGstNumber
+                                val selected = if (hasGstNumber) draft.effectiveGstPercent == slab else slab == 0
                                 FilterChip(
                                     selected = selected,
+                                    enabled = slabAllowed,
                                     onClick = { onGstChanged(slab) },
                                     label = {
                                         Text(
@@ -604,7 +722,7 @@ fun CreateBillScreen(
                             Text(
                                 text = String.format(
                                     strings.freeQuotaBanner,
-                                    todayBillCount.coerceAtMost(HipFreemiumConfig.FREE_DAILY_INVOICE_LIMIT)
+                                    monthlyBillCount.coerceAtMost(HipFreemiumConfig.FREE_MONTHLY_INVOICE_LIMIT)
                                 ),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -660,16 +778,160 @@ fun CreateBillScreen(
 }
 
 @Composable
+private fun QuickCatalogPickerDialog(
+    strings: HipStrings,
+    products: List<ShopProduct>,
+    onSelectProduct: (ShopProduct) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var query by remember { mutableStateOf("") }
+    val matches = remember(products, query) {
+        val q = query.trim().lowercase()
+        if (q.isBlank()) products
+        else products.filter {
+            it.name.lowercase().contains(q) || it.unit.lowercase().contains(q)
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Card(
+            shape = RoundedCornerShape(22.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            elevation = CardDefaults.cardElevation(defaultElevation = 8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp, vertical = 22.dp)
+                .testTag("quick_catalog_picker_dialog")
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = strings.catalogPickerTitle,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = RoyalBluePrimary,
+                        fontWeight = FontWeight.Bold
+                    )
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Filled.Close, contentDescription = strings.closeBtn)
+                    }
+                }
+
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = { Text(strings.searchProductsPlaceholder, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    leadingIcon = { Icon(Icons.Filled.Search, null, tint = RoyalBluePrimary) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("catalog_picker_search_input")
+                )
+
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(matches, key = { it.id.ifBlank { it.name } }) { product ->
+                        val bmp = remember(product.imageBase64) {
+                            ProductImageUtils.decodeBase64ToBitmap(product.imageBase64)
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                            border = BorderStroke(1.dp, BorderHairline),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { onSelectProduct(product) }
+                                .testTag("catalog_pick_item_${product.id}")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = RoyalBlueContainer,
+                                    modifier = Modifier.size(44.dp)
+                                ) {
+                                    if (bmp != null) {
+                                        Image(
+                                            bitmap = bmp.asImageBitmap(),
+                                            contentDescription = product.name,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                    } else {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = Icons.Filled.Inventory2,
+                                                contentDescription = null,
+                                                tint = RoyalBluePrimary,
+                                                modifier = Modifier.size(22.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = product.name,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${IndianCurrencyFormatter.formatInr(product.rate)} / ${product.unit.ifBlank { "pcs" }}",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = EmeraldAction,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                                Icon(
+                                    imageVector = Icons.Filled.Add,
+                                    contentDescription = strings.addItemBtn,
+                                    tint = RoyalBluePrimary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun VoiceHeroCard(
     strings: HipStrings,
     isListening: Boolean,
     hasExistingItems: Boolean,
+    autoCorrectEnabled: Boolean,
     recordingSeconds: Int,
     micLevel: Float,
     aiParseState: AiParseState,
     voiceError: String?,
     orderInputText: String,
     onMicClick: () -> Unit,
+    onToggleAutoCorrect: () -> Unit,
     onOrderInputChanged: (String) -> Unit,
     onParseClick: () -> Unit,
     onTrySampleClick: () -> Unit
@@ -779,6 +1041,40 @@ private fun VoiceHeroCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center
+            )
+
+            Spacer(Modifier.height(10.dp))
+
+            // Smart Voice Auto-Correct Toggle Chip
+            FilterChip(
+                selected = autoCorrectEnabled,
+                onClick = onToggleAutoCorrect,
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Filled.AutoFixHigh,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                },
+                label = {
+                    Text(
+                        text = if (autoCorrectEnabled) strings.autoCorrectOnLabel else strings.autoCorrectOffLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = EmeraldContainer,
+                    selectedLabelColor = OnEmeraldContainer,
+                    selectedLeadingIconColor = OnEmeraldContainer
+                ),
+                border = FilterChipDefaults.filterChipBorder(
+                    enabled = true,
+                    selected = autoCorrectEnabled,
+                    borderColor = BorderHairline,
+                    selectedBorderColor = EmeraldAction.copy(alpha = 0.5f)
+                ),
+                modifier = Modifier.testTag("voice_autocorrect_toggle")
             )
 
             AnimatedVisibility(visible = aiParseState is AiParseState.Parsing) {
@@ -914,30 +1210,49 @@ private fun VoiceHeroCard(
 private fun BillTypeChip(
     label: String,
     selected: Boolean,
+    locked: Boolean = false,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Surface(
         shape = RoundedCornerShape(12.dp),
-        color = if (selected) RoyalBluePrimary else MaterialTheme.colorScheme.surfaceVariant,
+        color = when {
+            locked -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+            selected -> RoyalBluePrimary
+            else -> MaterialTheme.colorScheme.surfaceVariant
+        },
         border = BorderStroke(
             width = 1.dp,
-            color = if (selected) RoyalBluePrimary else BorderHairline
+            color = if (selected && !locked) RoyalBluePrimary else BorderHairline
         ),
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
             .clickable(onClick = onClick)
     ) {
-        Box(
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 10.dp, vertical = 12.dp),
-            contentAlignment = Alignment.Center
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
         ) {
+            if (locked) {
+                Icon(
+                    imageVector = Icons.Filled.Lock,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                    modifier = Modifier.size(14.dp)
+                )
+                Spacer(Modifier.width(4.dp))
+            }
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelMedium,
-                color = if (selected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                color = when {
+                    locked -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
+                    selected -> Color.White
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                },
                 fontWeight = FontWeight.Bold,
                 textAlign = TextAlign.Center,
                 maxLines = 1
