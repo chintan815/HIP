@@ -196,6 +196,7 @@ private fun AuthenticatedHipShell(
     val profileState by viewModel.profileState.collectAsStateWithLifecycle()
     val invoicesState by viewModel.invoicesState.collectAsStateWithLifecycle()
     val filteredInvoices by viewModel.filteredInvoices.collectAsStateWithLifecycle()
+    val customerKhata by viewModel.customerKhata.collectAsStateWithLifecycle()
     val salesSummary by viewModel.salesSummary.collectAsStateWithLifecycle()
     val monthlyQuotaUsed by viewModel.monthlyQuotaUsed.collectAsStateWithLifecycle()
     val productsState by viewModel.productsState.collectAsStateWithLifecycle()
@@ -207,6 +208,7 @@ private fun AuthenticatedHipShell(
     val draftResetVersion by viewModel.draftResetVersion.collectAsStateWithLifecycle()
     val orderInputText by viewModel.orderInputText.collectAsStateWithLifecycle()
     val aiParseState by viewModel.aiParseState.collectAsStateWithLifecycle()
+    val isOcrParsing by viewModel.isOcrParsing.collectAsStateWithLifecycle()
     val autoCorrectEnabled by viewModel.autoCorrectEnabled.collectAsStateWithLifecycle()
     val isSavingBill by viewModel.isSavingBill.collectAsStateWithLifecycle()
     val isSavingProfile by viewModel.isSavingProfile.collectAsStateWithLifecycle()
@@ -346,6 +348,7 @@ private fun AuthenticatedHipShell(
             proValidUntilKey = profile?.proValidUntilKey.orEmpty(),
             monthlyBillCount = monthlyQuotaUsed,
             limitTriggered = proModalState.limitTriggered,
+            featureLockMessage = proModalState.featureLockMessage,
             onShowMessage = { msg ->
                 viewModel.showMessage(msg)
             },
@@ -365,6 +368,7 @@ private fun AuthenticatedHipShell(
                     strings = strings,
                     activeLanguage = activeLanguage,
                     proEnabled = proEnabled,
+                    isStarterPlan = profile?.isStarterPlan == true,
                     onLanguageSelected = { viewModel.setLanguage(it) },
                     onProBadgeClick = { viewModel.openProModal(limitTriggered = false) }
                 )
@@ -444,7 +448,13 @@ private fun AuthenticatedHipShell(
                             pdfFormat = pdfFormat,
                             onSelectPdfFormat = { viewModel.setPdfFormat(it) },
                             onMarkPaid = { viewModel.markInvoiceAsPaid(activePreview) },
+                            onRecordPayment = { amount, method, dateKey ->
+                                viewModel.recordPartialPayment(activePreview, amount, method, dateKey)
+                            },
                             onReminderSent = { viewModel.markReminderSent(activePreview) },
+                            onOpenProUpgradeForFeature = { msg ->
+                                viewModel.openProModal(limitTriggered = false, featureLockMessage = msg)
+                            },
                             onShowMessage = { viewModel.showMessage(it) },
                             onBack = { viewModel.closeInvoicePreview(startFreshBill = false) },
                             onCreateNewBill = { viewModel.closeInvoicePreview(startFreshBill = true) }
@@ -459,16 +469,21 @@ private fun AuthenticatedHipShell(
                                 draftResetVersion = draftResetVersion,
                                 orderInputText = orderInputText,
                                 aiParseState = aiParseState,
+                                isOcrParsing = isOcrParsing,
                                 autoCorrectEnabled = autoCorrectEnabled,
                                 isSavingBill = isSavingBill,
                                 monthlyBillCount = monthlyQuotaUsed,
                                 catalogProducts = savedProducts,
                                 onOpenProfileSetup = { viewModel.selectTab(HipTab.PROFILE) },
                                 onOpenProModal = { viewModel.openProModal(limitTriggered = false) },
+                                onOpenProUpgradeForFeature = { msg ->
+                                    viewModel.openProModal(limitTriggered = false, featureLockMessage = msg)
+                                },
                                 onToggleAutoCorrect = { viewModel.toggleAutoCorrect() },
                                 onOrderInputChanged = { viewModel.updateOrderInputText(it) },
                                 onParseWithAi = { viewModel.parseOrderWithAi(it) },
                                 onParseAudioWithAi = { viewModel.parseOrderAudio(it) },
+                                onParseImageWithAi = { viewModel.parseOrderImage(it) },
                                 onCustomerNameChanged = { viewModel.updateCustomerName(it) },
                                 onCustomerPhoneChanged = { viewModel.updateCustomerPhone(it) },
                                 onBillTypeChanged = { viewModel.updateBillType(it) },
@@ -492,6 +507,7 @@ private fun AuthenticatedHipShell(
                                 profile = profile,
                                 invoicesState = invoicesState,
                                 filteredInvoices = filteredInvoices,
+                                customerKhata = customerKhata,
                                 salesSummary = salesSummary,
                                 searchQuery = searchQuery,
                                 onSearchQueryChanged = { viewModel.updateSearchQuery(it) },
@@ -499,6 +515,15 @@ private fun AuthenticatedHipShell(
                                 onDeleteInvoice = { viewModel.deleteInvoice(it) },
                                 onReminderSent = { viewModel.markReminderSent(it) },
                                 onOpenAutoReminderQueue = { viewModel.openAutoReminderDialog() },
+                                onOpenProUpgradeForReport = {
+                                    viewModel.openProModal(
+                                        limitTriggered = false,
+                                        featureLockMessage = strings.proFeatureLockedReport
+                                    )
+                                },
+                                onOpenProUpgradeForFeature = { msg ->
+                                    viewModel.openProModal(limitTriggered = false, featureLockMessage = msg)
+                                },
                                 onShowMessage = { viewModel.showMessage(it) }
                             )
 
@@ -510,8 +535,8 @@ private fun AuthenticatedHipShell(
                                     searchQuery = productSearchQuery,
                                     isSavingProduct = isSavingProduct,
                                     onSearchQueryChanged = { viewModel.updateProductSearchQuery(it) },
-                                    onSaveProduct = { id, name, rate, unit, img, onSaved ->
-                                        viewModel.saveProduct(id, name, rate, unit, img, onSaved)
+                                    onSaveProduct = { id, name, rate, purchasePrice, unit, barcode, img, onSaved ->
+                                        viewModel.saveProduct(id, name, rate, purchasePrice, unit, barcode, img, onSaved)
                                     },
                                     onDeleteProduct = { viewModel.deleteProduct(it) },
                                     onShowMessage = { viewModel.showMessage(it) },
@@ -544,6 +569,9 @@ private fun AuthenticatedHipShell(
                                     onOpenProductsPage = { viewModel.openProductsPage() },
                                     onShowMessage = { viewModel.showMessage(it) },
                                     onOpenProModal = { viewModel.openProModal(limitTriggered = false) },
+                                    onOpenProUpgradeForFeature = { msg ->
+                                        viewModel.openProModal(limitTriggered = false, featureLockMessage = msg)
+                                    },
                                     onSignOut = {
                                         signOutFromHip(
                                             credentialManager = credentialManager,

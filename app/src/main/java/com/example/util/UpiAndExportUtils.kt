@@ -408,13 +408,18 @@ object InvoiceShareUtils {
         sb.append("*${strings.waTotalPayable}: ${IndianCurrencyFormatter.formatInr(invoice.grandTotal)}*\n")
         val effectiveUpiId = invoice.shopUpiId.trim().takeIf { it.contains("@") }
             ?: profile?.upiId?.trim().takeIf { it?.contains("@") == true }.orEmpty()
-        val isPaid = com.example.data.model.PaymentStatus.fromCode(invoice.paymentStatus) ==
-            com.example.data.model.PaymentStatus.PAID
+        val isPaid = invoice.isPaid
         if (isPaid) {
             sb.append("\n✅ *${strings.statusPaid}*\n")
-        } else if (effectiveUpiId.isNotBlank() || invoice.upiUri.isNotBlank()) {
-            sb.append("\n*${strings.waPayWithUpi}:*\n")
-            sb.append("${strings.waScanQrHint}\n")
+        } else {
+            if (invoice.hasPartialPayment) {
+                sb.append("${strings.paidAmountLabel}: ${IndianCurrencyFormatter.formatInr(invoice.effectivePaidAmount)}\n")
+                sb.append("*${strings.remainingBalanceLabel}: ${IndianCurrencyFormatter.formatInr(invoice.effectiveRemainingAmount)}*\n")
+            }
+            if (effectiveUpiId.isNotBlank() || invoice.upiUri.isNotBlank()) {
+                sb.append("\n*${strings.waPayWithUpi}:*\n")
+                sb.append("${strings.waScanQrHint}\n")
+            }
         }
         sb.append("\n_${strings.waFooter} • ${shopName}_")
         return sb.toString()
@@ -434,7 +439,16 @@ object InvoiceShareUtils {
         val shopName = resolveShopName(invoice, profile)
         val effectiveUpiId = invoice.shopUpiId.trim().takeIf { it.contains("@") }
             ?: profile?.upiId?.trim().takeIf { it?.contains("@") == true }.orEmpty()
-        val freshUpiUri = if (effectiveUpiId.contains("@")) {
+        val isPaid = invoice.isPaid
+        val qrAmount = if (isPaid) 0.0 else invoice.effectiveRemainingAmount
+        val freshUpiUri = if (effectiveUpiId.contains("@") && !isPaid && qrAmount > 0.0) {
+            UpiQrUtils.buildDynamicUpiUri(
+                upiId = effectiveUpiId,
+                shopName = shopName,
+                amount = qrAmount,
+                billNumber = invoice.billNumber
+            )
+        } else if (effectiveUpiId.contains("@") && isPaid) {
             UpiQrUtils.buildDynamicUpiUri(
                 upiId = effectiveUpiId,
                 shopName = shopName,
@@ -444,8 +458,6 @@ object InvoiceShareUtils {
         } else {
             invoice.upiUri
         }
-        val isPaid = com.example.data.model.PaymentStatus.fromCode(invoice.paymentStatus) ==
-            com.example.data.model.PaymentStatus.PAID
 
         val qrFile = if (freshUpiUri.isNotBlank()) {
             runCatching {
@@ -551,7 +563,8 @@ object InvoiceShareUtils {
         includeQrHint: Boolean
     ): String {
         val shopName = resolveShopName(invoice, profile)
-        val amountFormatted = IndianCurrencyFormatter.formatInr(invoice.grandTotal)
+        val pendingAmt = if (invoice.isPaid) 0.0 else invoice.effectiveRemainingAmount
+        val amountFormatted = IndianCurrencyFormatter.formatInr(pendingAmt)
         val dateText = invoice.dateKey.ifBlank { todayIso() }
         val sb = StringBuilder()
         sb.append("*$shopName* — ${strings.reminderHeader}\n")
@@ -570,6 +583,9 @@ object InvoiceShareUtils {
                 shopName
             )
         )
+        if (invoice.hasPartialPayment) {
+            sb.append("\n(${strings.grandTotalLabel}: ${IndianCurrencyFormatter.formatInr(invoice.grandTotal)} • ${strings.paidAmountLabel}: ${IndianCurrencyFormatter.formatInr(invoice.effectivePaidAmount)})")
+        }
         sb.append("\n")
         if (includeQrHint) {
             sb.append("\n${strings.reminderScanQrLine}\n")
@@ -591,11 +607,12 @@ object InvoiceShareUtils {
         val shopName = resolveShopName(invoice, profile)
         val effectiveUpiId = invoice.shopUpiId.trim().takeIf { it.contains("@") }
             ?: profile?.upiId?.trim().takeIf { it?.contains("@") == true }.orEmpty()
-        val freshUpiUri = if (effectiveUpiId.contains("@")) {
+        val reminderAmount = invoice.effectiveRemainingAmount.coerceAtLeast(0.0)
+        val freshUpiUri = if (effectiveUpiId.contains("@") && reminderAmount > 0.0) {
             UpiQrUtils.buildDynamicUpiUri(
                 upiId = effectiveUpiId,
                 shopName = shopName,
-                amount = invoice.grandTotal,
+                amount = reminderAmount,
                 billNumber = invoice.billNumber
             )
         } else {
@@ -701,13 +718,13 @@ object InvoiceShareUtils {
         val shopName = profile?.shopName?.trim()?.takeIf { it.isNotBlank() }
             ?: profile?.ownerName?.trim()?.takeIf { it.isNotBlank() }
             ?: "My Shop"
-        val totalDue = dueInvoices.sumOf { it.grandTotal }
+        val totalDue = dueInvoices.sumOf { it.effectiveRemainingAmount }
         val sb = StringBuilder()
         sb.append("*$shopName* — ${strings.ownerSummaryHeader}\n")
         sb.append("━━━━━━━━━━━━━━━\n")
         dueInvoices.forEachIndexed { idx, inv ->
             val days = daysSinceDateKey(inv.dateKey)
-            val amt = IndianCurrencyFormatter.formatInr(inv.grandTotal)
+            val amt = IndianCurrencyFormatter.formatInr(inv.effectiveRemainingAmount)
             val phonePart = if (inv.customerPhone.isNotBlank()) " (${inv.customerPhone})" else ""
             sb.append("${idx + 1}. *${inv.customerName}*$phonePart — *$amt*\n")
             sb.append("   ${inv.billNumber} • ${inv.dateKey} (${days}d)\n")
@@ -760,6 +777,97 @@ object InvoiceShareUtils {
         val ownerPhone = profile?.mobile.orEmpty().filter { it.isDigit() || it == '+' }
         val smsUri = Uri.parse("smsto:$ownerPhone")
         val smsIntent = Intent(Intent.ACTION_SENDTO, smsUri).apply {
+            putExtra("sms_body", message)
+        }
+        return try {
+            context.startActivity(smsIntent)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun buildCustomerStatementMessage(
+        customerName: String,
+        invoices: List<Invoice>,
+        profile: UserProfile?,
+        strings: HipStrings
+    ): String {
+        val shopName = profile?.shopName?.trim()?.takeIf { it.isNotBlank() }
+            ?: profile?.ownerName?.trim()?.takeIf { it.isNotBlank() }
+            ?: "My Shop"
+        val totalBilled = invoices.sumOf { it.grandTotal }
+        val totalPaid = invoices.sumOf { it.effectivePaidAmount }
+        val totalPending = invoices.sumOf { it.effectiveRemainingAmount }
+        val pendingBills = invoices.filter { !it.isPaid && it.effectiveRemainingAmount > 0.01 }
+
+        val sb = StringBuilder()
+        sb.append("*$shopName* — ${strings.statementHeader}\n")
+        if (!profile?.mobile.isNullOrBlank()) {
+            sb.append("Ph: ${profile?.mobile}\n")
+        }
+        sb.append("━━━━━━━━━━━━━━━\n")
+        sb.append("${strings.waCustomer}: *$customerName*\n")
+        sb.append("${strings.totalBillsLabel}: ${invoices.size}\n")
+        sb.append("${strings.statementTotalBilled}: ${IndianCurrencyFormatter.formatInr(totalBilled)}\n")
+        sb.append("${strings.paidAmountLabel}: ${IndianCurrencyFormatter.formatInr(totalPaid)}\n")
+        sb.append("*${strings.remainingBalanceLabel}: ${IndianCurrencyFormatter.formatInr(totalPending)}*\n")
+
+        if (pendingBills.isNotEmpty()) {
+            sb.append("━━━━━━━━━━━━━━━\n")
+            sb.append("*${strings.unpaidBillsLabel}:*\n")
+            pendingBills.take(15).forEachIndexed { idx, inv ->
+                val rem = IndianCurrencyFormatter.formatInr(inv.effectiveRemainingAmount)
+                val paidNote = if (inv.hasPartialPayment) {
+                    " (${strings.paidAmountLabel}: ${IndianCurrencyFormatter.formatInr(inv.effectivePaidAmount)})"
+                } else ""
+                sb.append("${idx + 1}. ${inv.billNumber} (${inv.dateKey}) — *$rem*$paidNote\n")
+            }
+        }
+        val upiId = profile?.upiId?.trim().orEmpty()
+        if (totalPending > 0.01 && upiId.contains("@")) {
+            sb.append("\nUPI ID: $upiId\n")
+        }
+        sb.append("\n_${strings.waFooter} • ${shopName}_")
+        return sb.toString()
+    }
+
+    fun sendCustomerStatementViaWhatsApp(
+        context: Context,
+        customerName: String,
+        customerPhone: String,
+        invoices: List<Invoice>,
+        profile: UserProfile?,
+        strings: HipStrings
+    ) {
+        val message = buildCustomerStatementMessage(customerName, invoices, profile, strings)
+        val cleanDigits = normalizeIndianWhatsAppDigits(customerPhone)
+        if (cleanDigits.isNotBlank()) {
+            launchDirectWhatsAppTextToPhone(
+                context = context,
+                cleanWaDigits = cleanDigits,
+                message = message,
+                profile = profile,
+                chooserLabel = strings.sendFullStatementBtn
+            )
+            return
+        }
+        shareOnWhatsApp(context, message, profile, strings.sendFullStatementBtn)
+    }
+
+    fun sendCustomerStatementViaSms(
+        context: Context,
+        customerName: String,
+        customerPhone: String,
+        invoices: List<Invoice>,
+        profile: UserProfile?,
+        strings: HipStrings
+    ): Boolean {
+        val message = buildCustomerStatementMessage(customerName, invoices, profile, strings)
+            .replace("*", "")
+            .replace("_", "")
+        val cleanPhone = customerPhone.filter { it.isDigit() || it == '+' }
+        val smsIntent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:$cleanPhone")).apply {
             putExtra("sms_body", message)
         }
         return try {
@@ -835,8 +943,18 @@ object InvoiceShareUtils {
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             textAlign = Paint.Align.CENTER
         }
-        canvas.drawText("${strings.billedToLabel}: ${invoice.customerName.take(26)}", cx, 308f, customerPaint)
-        canvas.drawText(IndianCurrencyFormatter.formatInr(invoice.grandTotal), cx, 386f, totalPaint)
+        val displayAmount = if (!isPaid && invoice.hasPartialPayment) {
+            invoice.effectiveRemainingAmount
+        } else {
+            invoice.grandTotal
+        }
+        val subtitleLabel = if (!isPaid && invoice.hasPartialPayment) {
+            "${strings.remainingBalanceLabel}: ${invoice.customerName.take(22)}"
+        } else {
+            "${strings.billedToLabel}: ${invoice.customerName.take(26)}"
+        }
+        canvas.drawText(subtitleLabel, cx, 308f, customerPaint)
+        canvas.drawText(IndianCurrencyFormatter.formatInr(displayAmount), cx, 386f, totalPaint)
 
         // Large High-Contrast Exact-Amount QR Code
         val qrFrame = RectF(190f, 452f, 890f, 1152f)
@@ -1123,17 +1241,28 @@ object InvoiceShareUtils {
         canvas.drawText(strings.grandTotalLabel, 360f, sumY + 4f, totalTitlePaint)
         canvas.drawText(IndianCurrencyFormatter.formatInr(invoice.grandTotal), pageWidth - 44f, sumY + 4f, totalValPaint)
 
-        // UPI QR Code block (with PAID stamp overlay when marked paid)
+        val isPaid = invoice.isPaid
+        if (!isPaid && invoice.effectivePaidAmount > 0.0) {
+            sumY += 24f
+            canvas.drawText(strings.paidAmountLabel, 360f, sumY, bodyPaint)
+            canvas.drawText(IndianCurrencyFormatter.formatInr(invoice.effectivePaidAmount), pageWidth - 44f, sumY, rightBodyPaint)
+            sumY += 18f
+            val remPaint = Paint(valuePaint).apply { color = Color.parseColor("#B45309"); textSize = 12f }
+            val remRightPaint = Paint(rightBoldPaint).apply { color = Color.parseColor("#B45309"); textSize = 12.5f }
+            canvas.drawText(strings.remainingBalanceLabel, 360f, sumY, remPaint)
+            canvas.drawText(IndianCurrencyFormatter.formatInr(invoice.effectiveRemainingAmount), pageWidth - 44f, sumY, remRightPaint)
+        }
+
+        // UPI QR Code block (strictly uses Remaining Balance for pending bills)
         val qrY = maxOf(sumY + 42f, summaryStartY + 80f)
         val effectiveUpiId = invoice.shopUpiId.trim().takeIf { it.contains("@") }
             ?: profile?.upiId?.trim().takeIf { it?.contains("@") == true }.orEmpty()
-        val effectiveUpiUri = if (effectiveUpiId.contains("@")) {
-            UpiQrUtils.buildDynamicUpiUri(effectiveUpiId, shopName, invoice.grandTotal, invoice.billNumber)
+        val qrAmount = if (isPaid) invoice.grandTotal else invoice.effectiveRemainingAmount
+        val effectiveUpiUri = if (effectiveUpiId.contains("@") && qrAmount > 0.0) {
+            UpiQrUtils.buildDynamicUpiUri(effectiveUpiId, shopName, qrAmount, invoice.billNumber)
         } else {
             invoice.upiUri
         }
-        val isPaid = com.example.data.model.PaymentStatus.fromCode(invoice.paymentStatus) ==
-            com.example.data.model.PaymentStatus.PAID
         if (effectiveUpiUri.isNotBlank() && qrY + 140f < pageHeight - 30f) {
             val qrBitmap = UpiQrUtils.generateQrBitmap(effectiveUpiUri, 260)
             if (qrBitmap != null) {
@@ -1150,8 +1279,9 @@ object InvoiceShareUtils {
                     valuePaint
                 )
                 canvas.drawText("UPI ID: $effectiveUpiId", 174f, qrY + 46f, bodyPaint)
+                val qrAmtLabel = if (!isPaid && invoice.hasPartialPayment) strings.remainingBalanceLabel else strings.grandTotalLabel
                 canvas.drawText(
-                    "${strings.grandTotalLabel}: ${IndianCurrencyFormatter.formatInr(invoice.grandTotal)}",
+                    "$qrAmtLabel: ${IndianCurrencyFormatter.formatInr(qrAmount)}",
                     174f,
                     qrY + 66f,
                     totalTitlePaint
@@ -1180,14 +1310,17 @@ object InvoiceShareUtils {
         val shopName = resolveShopName(invoice, profile)
         val effectiveUpiId = invoice.shopUpiId.trim().takeIf { it.contains("@") }
             ?: profile?.upiId?.trim().takeIf { it?.contains("@") == true }.orEmpty()
-        val effectiveUpiUri = if (effectiveUpiId.contains("@")) {
-            UpiQrUtils.buildDynamicUpiUri(effectiveUpiId, shopName, invoice.grandTotal, invoice.billNumber)
+        val isPaidThermal = invoice.isPaid
+        val thermalQrAmount = if (isPaidThermal) invoice.grandTotal else invoice.effectiveRemainingAmount
+        val effectiveUpiUri = if (effectiveUpiId.contains("@") && thermalQrAmount > 0.0) {
+            UpiQrUtils.buildDynamicUpiUri(effectiveUpiId, shopName, thermalQrAmount, invoice.billNumber)
         } else {
             invoice.upiUri
         }
+        val partialExtra = if (!isPaidThermal && invoice.effectivePaidAmount > 0.0) 28 else 0
         val qrHeight = if (effectiveUpiUri.isNotBlank()) 136 else 0
-        val estimatedHeight = 264 + (invoice.items.size * 28) + qrHeight
-        val pageHeight = estimatedHeight.coerceIn(360, 1400)
+        val estimatedHeight = 264 + (invoice.items.size * 28) + qrHeight + partialExtra
+        val pageHeight = estimatedHeight.coerceIn(360, 1440)
 
         val pageInfo = PdfDocument.PageInfo.Builder(pageWidth, pageHeight, 1).create()
         val page = pdfDocument.startPage(pageInfo)
@@ -1284,8 +1417,15 @@ object InvoiceShareUtils {
         canvas.drawText(IndianCurrencyFormatter.formatInr(invoice.grandTotal), pageWidth - 10f, y, rightBold)
         y += 12f
 
-        val isPaid = com.example.data.model.PaymentStatus.fromCode(invoice.paymentStatus) ==
-            com.example.data.model.PaymentStatus.PAID
+        val isPaid = invoice.isPaid
+        if (!isPaid && invoice.effectivePaidAmount > 0.0) {
+            canvas.drawText(strings.paidAmountLabel, 10f, y, leftText)
+            canvas.drawText(IndianCurrencyFormatter.formatInr(invoice.effectivePaidAmount), pageWidth - 10f, y, rightText)
+            y += 11f
+            canvas.drawText(strings.remainingBalanceLabel, 10f, y, leftBold)
+            canvas.drawText(IndianCurrencyFormatter.formatInr(invoice.effectiveRemainingAmount), pageWidth - 10f, y, rightBold)
+            y += 12f
+        }
         if (effectiveUpiUri.isNotBlank()) {
             val qrBitmap = UpiQrUtils.generateQrBitmap(effectiveUpiUri, 200)
             if (qrBitmap != null) {

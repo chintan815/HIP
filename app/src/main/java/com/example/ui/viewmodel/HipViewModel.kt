@@ -1,5 +1,6 @@
 package com.example.ui.viewmodel
 
+import android.graphics.Bitmap
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -12,11 +13,14 @@ import com.example.data.model.BillDraft
 import com.example.data.model.BillType
 import com.example.data.model.DraftLineItem
 import com.example.data.model.Invoice
+import com.example.data.model.PaymentEntry
+import com.example.data.model.PaymentMethod
 import com.example.data.model.PaymentStatus
 import com.example.data.model.PdfFormat
 import com.example.data.model.ShopProduct
 import com.example.data.model.UserProfile
 import com.example.data.model.WhatsAppAppPreference
+import com.example.data.model.round2
 import com.example.data.payment.SubscriptionPlan
 import com.example.util.InvoiceShareUtils
 import com.example.util.UpiQrUtils
@@ -75,14 +79,31 @@ enum class HipTab {
 
 data class ProModalState(
     val visible: Boolean = false,
-    val limitTriggered: Boolean = false
+    val limitTriggered: Boolean = false,
+    val featureLockMessage: String? = null
 )
 
 data class SalesSummary(
     val todaySales: Double = 0.0,
     val todayCount: Int = 0,
     val monthSales: Double = 0.0,
-    val monthCount: Int = 0
+    val monthCount: Int = 0,
+    val totalPendingUdhaar: Double = 0.0,
+    val pendingBillCount: Int = 0,
+    val estimatedProfit: Double = 0.0,
+    val hasProfitData: Boolean = false
+)
+
+data class CustomerKhataEntry(
+    val key: String,
+    val customerName: String,
+    val customerPhone: String,
+    val totalBilled: Double,
+    val totalPaid: Double,
+    val totalPendingUdhaar: Double,
+    val unpaidBillCount: Int,
+    val totalBillCount: Int,
+    val invoices: List<Invoice>
 )
 
 class HipViewModel(
@@ -108,6 +129,9 @@ class HipViewModel(
 
     private val _aiParseState = MutableStateFlow<AiParseState>(AiParseState.Idle)
     val aiParseState: StateFlow<AiParseState> = _aiParseState.asStateFlow()
+
+    private val _isOcrParsing = MutableStateFlow(false)
+    val isOcrParsing: StateFlow<Boolean> = _isOcrParsing.asStateFlow()
 
     private val _isSavingBill = MutableStateFlow(false)
     val isSavingBill: StateFlow<Boolean> = _isSavingBill.asStateFlow()
@@ -204,26 +228,6 @@ class HipViewModel(
             initialValue = CloudDataState.Loading
         )
 
-    val salesSummary: StateFlow<SalesSummary> = invoicesState
-        .map { state ->
-            val invoices = (state as? CloudDataState.Success)?.data.orEmpty()
-            val todayKey = currentDateKey()
-            val monthKey = currentMonthKey()
-            val todayBills = invoices.filter { it.dateKey == todayKey }
-            val monthBills = invoices.filter { it.monthKey == monthKey }
-            SalesSummary(
-                todaySales = todayBills.sumOf { it.grandTotal },
-                todayCount = todayBills.size,
-                monthSales = monthBills.sumOf { it.grandTotal },
-                monthCount = monthBills.size
-            )
-        }
-        .stateIn(
-            scope = viewModelScope,
-            started = SharingStarted.WhileSubscribed(5000L),
-            initialValue = SalesSummary()
-        )
-
     val productsState: StateFlow<CloudDataState<List<ShopProduct>>> = repository.observeProducts()
         .map<List<ShopProduct>, CloudDataState<List<ShopProduct>>> { list ->
             CloudDataState.Success(list)
@@ -242,6 +246,44 @@ class HipViewModel(
             initialValue = CloudDataState.Loading
         )
 
+    val salesSummary: StateFlow<SalesSummary> = combine(invoicesState, productsState) { iState, pState ->
+        val invoices = (iState as? CloudDataState.Success)?.data.orEmpty()
+        val products = (pState as? CloudDataState.Success)?.data.orEmpty()
+        val todayKey = currentDateKey()
+        val monthKey = currentMonthKey()
+        val todayBills = invoices.filter { it.dateKey == todayKey }
+        val monthBills = invoices.filter { it.monthKey == monthKey }
+        val pendingBills = invoices.filter { !it.isPaid && it.effectiveRemainingAmount > 0.01 }
+        val productsWithCost = products.filter { it.purchasePrice > 0.0 }
+        var estProfit = 0.0
+        var matchedAnyCost = false
+        if (productsWithCost.isNotEmpty()) {
+            monthBills.forEach { inv ->
+                inv.items.forEach { item ->
+                    val matched = findBestCatalogMatch(item.name, productsWithCost)
+                    if (matched != null && matched.purchasePrice > 0.0) {
+                        matchedAnyCost = true
+                        estProfit += (item.rate - matched.purchasePrice) * item.quantity
+                    }
+                }
+            }
+        }
+        SalesSummary(
+            todaySales = round2(todayBills.sumOf { it.grandTotal }),
+            todayCount = todayBills.size,
+            monthSales = round2(monthBills.sumOf { it.grandTotal }),
+            monthCount = monthBills.size,
+            totalPendingUdhaar = round2(pendingBills.sumOf { it.effectiveRemainingAmount }),
+            pendingBillCount = pendingBills.size,
+            estimatedProfit = round2(estProfit),
+            hasProfitData = productsWithCost.isNotEmpty() && matchedAnyCost
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000L),
+        initialValue = SalesSummary()
+    )
+
     val filteredProducts: StateFlow<List<ShopProduct>> = combine(productsState, _productSearchQuery) { state, query ->
         val list = (state as? CloudDataState.Success)?.data.orEmpty()
         val q = query.trim().lowercase()
@@ -249,6 +291,7 @@ class HipViewModel(
         else list.filter { prod ->
             prod.name.lowercase().contains(q) ||
                 prod.unit.lowercase().contains(q) ||
+                prod.barcode.lowercase().contains(q) ||
                 formatRateCompact(prod.rate).contains(q)
         }
     }.stateIn(
@@ -292,12 +335,47 @@ class HipViewModel(
         initialValue = emptyList()
     )
 
+    val customerKhata: StateFlow<List<CustomerKhataEntry>> = filteredInvoices
+        .map { list ->
+            list.groupBy { inv ->
+                val digits = inv.customerPhone.filter { it.isDigit() }.takeLast(10)
+                if (digits.length >= 10) "ph:$digits"
+                else "nm:${normalizeProductKey(inv.customerName).ifBlank { "walkin" }}"
+            }.map { (key, group) ->
+                val displayName = group.firstOrNull { it.customerName.isNotBlank() }?.customerName ?: "Walk-in Customer"
+                val displayPhone = group.firstOrNull { it.customerPhone.isNotBlank() }?.customerPhone.orEmpty()
+                val totalBilled = round2(group.sumOf { it.grandTotal })
+                val totalPaid = round2(group.sumOf { it.effectivePaidAmount })
+                val totalPending = round2(group.sumOf { it.effectiveRemainingAmount })
+                val unpaidCount = group.count { !it.isPaid && it.effectiveRemainingAmount > 0.01 }
+                CustomerKhataEntry(
+                    key = key,
+                    customerName = displayName,
+                    customerPhone = displayPhone,
+                    totalBilled = totalBilled,
+                    totalPaid = totalPaid,
+                    totalPendingUdhaar = totalPending,
+                    unpaidBillCount = unpaidCount,
+                    totalBillCount = group.size,
+                    invoices = group
+                )
+            }.sortedWith(
+                compareByDescending<CustomerKhataEntry> { it.totalPendingUdhaar }
+                    .thenBy { it.customerName.lowercase() }
+            )
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000L),
+            initialValue = emptyList()
+        )
+
     val dueAutoReminders: StateFlow<List<Invoice>> = combine(profileState, invoicesState) { pState, iState ->
         val profile = (pState as? CloudDataState.Success)?.data
         val invoices = (iState as? CloudDataState.Success)?.data.orEmpty()
         val intervalDays = profile?.effectiveReminderDays ?: 7
         val due = invoices.filter { InvoiceShareUtils.isReminderDue(it, intervalDays) }
-        if (profile?.autoReminderEnabled == true && due.isNotEmpty() && !hasAutoPromptedThisSession) {
+        if (profile?.autoReminderEnabled == true && profile.canUseProFeatures && due.isNotEmpty() && !hasAutoPromptedThisSession) {
             hasAutoPromptedThisSession = true
             _showAutoReminderDialog.value = true
         }
@@ -371,13 +449,16 @@ class HipViewModel(
         productId: String?,
         name: String,
         rateText: String,
+        purchasePriceText: String,
         unit: String,
+        barcode: String,
         imageBase64: String,
         onSaved: () -> Unit = {}
     ) {
         val strings = HipLocalization.forLanguage(_language.value)
         val cleanName = name.trim()
         val parsedRate = rateText.trim().toDoubleOrNull() ?: 0.0
+        val parsedPurchasePrice = purchasePriceText.trim().toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
         if (cleanName.isBlank() || parsedRate <= 0.0) {
             _snackbarMessage.value = strings.productValidationError
             return
@@ -388,7 +469,9 @@ class HipViewModel(
                 productId = productId,
                 name = cleanName,
                 rate = parsedRate,
+                purchasePrice = parsedPurchasePrice,
                 unit = unit,
+                barcode = barcode,
                 imageBase64 = imageBase64
             )
             _isSavingProduct.value = false
@@ -503,6 +586,42 @@ class HipViewModel(
                 _aiParseState.value = AiParseState.Error(
                     e.localizedMessage ?: "Could not understand voice audio. Please speak clearly or type below."
                 )
+            }
+        }
+    }
+
+    fun parseOrderImage(bitmap: Bitmap) {
+        val strings = HipLocalization.forLanguage(_language.value)
+        val catalog = (productsState.value as? CloudDataState.Success)?.data.orEmpty()
+        activeParseJob?.cancel()
+        activeParseJob = viewModelScope.launch {
+            _isOcrParsing.value = true
+            _aiParseState.value = AiParseState.Parsing
+            try {
+                val parsed = aiParser.parseOrderImage(
+                    bitmap = bitmap,
+                    activeLanguage = _language.value,
+                    autoCorrectEnabled = _autoCorrectEnabled.value,
+                    catalogProducts = catalog
+                )
+                if (parsed.transcript.isNotBlank()) {
+                    _orderInputText.value = parsed.transcript
+                }
+                applyParsedBillResult(parsed, fallbackNotes = parsed.transcript, catalog = catalog)
+                _snackbarMessage.value = String.format(strings.ocrSuccessMsg, parsed.items.size)
+            } catch (e: TimeoutCancellationException) {
+                Log.e(TAG, "AI OCR parsing timed out", e)
+                _aiParseState.value = AiParseState.Error(strings.ocrFailedMsg)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "AI OCR parsing failed", e)
+                _aiParseState.value = AiParseState.Error(strings.ocrFailedMsg)
+            } finally {
+                _isOcrParsing.value = false
+                if (!bitmap.isRecycled) {
+                    runCatching { bitmap.recycle() }
+                }
             }
         }
     }
@@ -656,8 +775,17 @@ class HipViewModel(
     }
 
     fun updateBillType(billType: BillType) {
+        val profile = (profileState.value as? CloudDataState.Success)?.data
+        val strings = HipLocalization.forLanguage(_language.value)
+        if (billType == BillType.TAX_INVOICE && profile?.canUseProFeatures == false) {
+            openProModal(
+                limitTriggered = false,
+                featureLockMessage = String.format(strings.proFeatureLockedUpgrade, strings.taxInvoiceGst)
+            )
+            _billDraft.value = _billDraft.value.copy(billType = BillType.ESTIMATE, gstPercent = 0)
+            return
+        }
         if (billType == BillType.TAX_INVOICE && !canCreateGstBill()) {
-            val strings = HipLocalization.forLanguage(_language.value)
             _snackbarMessage.value = strings.gstRequiresProfileNumberMsg
             _billDraft.value = _billDraft.value.copy(billType = BillType.ESTIMATE, gstPercent = 0)
             return
@@ -672,8 +800,17 @@ class HipViewModel(
     }
 
     fun updateGstPercent(gst: Int) {
+        val profile = (profileState.value as? CloudDataState.Success)?.data
+        val strings = HipLocalization.forLanguage(_language.value)
+        if (gst > 0 && profile?.canUseProFeatures == false) {
+            openProModal(
+                limitTriggered = false,
+                featureLockMessage = String.format(strings.proFeatureLockedUpgrade, strings.taxInvoiceGst)
+            )
+            _billDraft.value = _billDraft.value.copy(billType = BillType.ESTIMATE, gstPercent = 0)
+            return
+        }
         if (gst > 0 && !canCreateGstBill()) {
-            val strings = HipLocalization.forLanguage(_language.value)
             _snackbarMessage.value = strings.gstRequiresProfileNumberMsg
             _billDraft.value = _billDraft.value.copy(billType = BillType.ESTIMATE, gstPercent = 0)
             return
@@ -798,6 +935,9 @@ class HipViewModel(
             gstAmount = effectiveDraft.gstAmount,
             discountAmount = effectiveDraft.discountAmount,
             grandTotal = grandTotal,
+            paidAmount = 0.0,
+            remainingAmount = grandTotal,
+            paymentHistory = emptyList(),
             upiUri = upiUri,
             dateKey = currentDateKey(),
             monthKey = currentMonthKey(),
@@ -906,20 +1046,120 @@ class HipViewModel(
     fun markInvoiceAsPaid(invoice: Invoice) {
         if (invoice.id.isBlank()) return
         val strings = HipLocalization.forLanguage(_language.value)
-        if (PaymentStatus.fromCode(invoice.paymentStatus) == PaymentStatus.PAID) {
+        if (invoice.isPaid) {
             _snackbarMessage.value = strings.alreadyPaidLockedMsg
             return
         }
         viewModelScope.launch {
-            val result = repository.markInvoicePaid(invoice.id)
+            val result = repository.markInvoicePaid(
+                invoiceId = invoice.id,
+                grandTotal = invoice.grandTotal,
+                finalDateKey = currentDateKey()
+            )
             result.onSuccess {
                 if (_previewInvoice.value?.id == invoice.id) {
                     _previewInvoice.value = _previewInvoice.value?.copy(
-                        paymentStatus = PaymentStatus.PAID.code
+                        paymentStatus = PaymentStatus.PAID.code,
+                        paidAmount = round2(invoice.grandTotal),
+                        remainingAmount = 0.0
                     )
                 }
             }.onFailure { err ->
                 _snackbarMessage.value = err.localizedMessage ?: "Failed to update payment status"
+            }
+        }
+    }
+
+    /**
+     * Records a partial or full payment (Jama-Udhaar), updates Paid/Remaining balance,
+     * recalculates the dynamic UPI QR URI strictly for the Remaining Balance, and appends
+     * an entry to the invoice's payment history log.
+     */
+    fun recordPartialPayment(
+        invoice: Invoice,
+        amount: Double,
+        method: PaymentMethod,
+        dateKey: String,
+        onSuccess: () -> Unit = {}
+    ) {
+        if (invoice.id.isBlank()) return
+        val strings = HipLocalization.forLanguage(_language.value)
+        if (invoice.isPaid) {
+            _snackbarMessage.value = strings.alreadyPaidLockedMsg
+            return
+        }
+        val currentRemaining = invoice.effectiveRemainingAmount
+        val cleanAmount = round2(amount)
+        if (cleanAmount <= 0.0 || cleanAmount > currentRemaining + 0.01) {
+            _snackbarMessage.value = strings.invalidPaymentAmountMsg
+            return
+        }
+
+        val cappedAmount = minOf(cleanAmount, currentRemaining)
+        val newPaid = round2((invoice.effectivePaidAmount + cappedAmount).coerceAtMost(invoice.grandTotal))
+        val newRemaining = round2((invoice.grandTotal - newPaid).coerceAtLeast(0.0))
+        val isNowPaid = newRemaining <= 0.01
+        val finalRemaining = if (isNowPaid) 0.0 else newRemaining
+        val finalPaid = if (isNowPaid) round2(invoice.grandTotal) else newPaid
+        val newStatus = if (isNowPaid) PaymentStatus.PAID else PaymentStatus.PENDING
+
+        val safeDate = if (Regex("^[0-9]{4}-[0-9]{2}-[0-9]{2}$").matches(dateKey.trim())) {
+            dateKey.trim()
+        } else {
+            currentDateKey()
+        }
+        val newEntry = PaymentEntry(
+            amount = cappedAmount,
+            method = method.code,
+            dateKey = safeDate
+        )
+        val updatedHistory = (invoice.paymentHistory + newEntry).takeLast(50)
+
+        val profile = (profileState.value as? CloudDataState.Success)?.data
+        val upiId = invoice.shopUpiId.trim().takeIf { it.contains("@") }
+            ?: profile?.upiId?.trim().takeIf { it?.contains("@") == true }.orEmpty()
+        val shopName = InvoiceShareUtils.resolveShopName(invoice, profile)
+        val newUpiUri = if (!isNowPaid && upiId.contains("@") && finalRemaining > 0.0) {
+            UpiQrUtils.buildDynamicUpiUri(
+                upiId = upiId,
+                shopName = shopName,
+                amount = finalRemaining,
+                billNumber = invoice.billNumber
+            )
+        } else if (isNowPaid) {
+            UpiQrUtils.buildDynamicUpiUri(
+                upiId = upiId,
+                shopName = shopName,
+                amount = invoice.grandTotal,
+                billNumber = invoice.billNumber
+            )
+        } else {
+            invoice.upiUri
+        }
+
+        viewModelScope.launch {
+            val result = repository.recordPartialPayment(
+                invoiceId = invoice.id,
+                newPaidAmount = finalPaid,
+                newRemainingAmount = finalRemaining,
+                newStatus = newStatus,
+                newUpiUri = newUpiUri,
+                updatedHistory = updatedHistory
+            )
+            result.onSuccess {
+                if (_previewInvoice.value?.id == invoice.id) {
+                    _previewInvoice.value = _previewInvoice.value?.copy(
+                        paidAmount = finalPaid,
+                        remainingAmount = finalRemaining,
+                        paymentStatus = newStatus.code,
+                        upiUri = newUpiUri,
+                        paymentHistory = updatedHistory
+                    )
+                }
+                _snackbarMessage.value = strings.paymentRecordedMsg
+                onSuccess()
+            }.onFailure { err ->
+                _snackbarMessage.value = err.localizedMessage ?: "Failed to record payment"
             }
         }
     }
@@ -940,6 +1180,16 @@ class HipViewModel(
     }
 
     fun setPdfFormat(format: PdfFormat) {
+        val profile = (profileState.value as? CloudDataState.Success)?.data
+        if (format == PdfFormat.THERMAL_80MM && profile?.canUseProFeatures == false) {
+            val strings = HipLocalization.forLanguage(_language.value)
+            _pdfFormat.value = PdfFormat.A4
+            openProModal(
+                limitTriggered = false,
+                featureLockMessage = String.format(strings.proFeatureLockedUpgrade, strings.pdfFormatThermal)
+            )
+            return
+        }
         _pdfFormat.value = format
     }
 
@@ -947,12 +1197,20 @@ class HipViewModel(
         _searchQuery.value = query
     }
 
-    fun openProModal(limitTriggered: Boolean = false) {
-        _proModalState.value = ProModalState(visible = true, limitTriggered = limitTriggered)
+    fun openProModal(limitTriggered: Boolean = false, featureLockMessage: String? = null) {
+        _proModalState.value = ProModalState(
+            visible = true,
+            limitTriggered = limitTriggered,
+            featureLockMessage = featureLockMessage
+        )
     }
 
     fun dismissProModal() {
-        _proModalState.value = ProModalState(visible = false, limitTriggered = false)
+        _proModalState.value = ProModalState(
+            visible = false,
+            limitTriggered = false,
+            featureLockMessage = null
+        )
     }
 
     fun onRazorpaySubscriptionSuccess(plan: SubscriptionPlan, paymentId: String) {
@@ -965,8 +1223,17 @@ class HipViewModel(
                 validUntilKey = validUntilKey
             )
             result.onSuccess {
+                if (plan == SubscriptionPlan.STARTER_MONTHLY) {
+                    _pdfFormat.value = PdfFormat.A4
+                    _billDraft.value = _billDraft.value.copy(billType = BillType.ESTIMATE, gstPercent = 0)
+                }
                 dismissProModal()
-                _snackbarMessage.value = "${strings.proPaymentSuccessMsg} ($paymentId)"
+                val activeMsg = if (plan == SubscriptionPlan.STARTER_MONTHLY) {
+                    "${strings.starterActiveBadge} ($paymentId)"
+                } else {
+                    "${strings.proPaymentSuccessMsg} ($paymentId)"
+                }
+                _snackbarMessage.value = activeMsg
             }.onFailure { err ->
                 _snackbarMessage.value = err.localizedMessage ?: "Failed to activate subscription"
             }

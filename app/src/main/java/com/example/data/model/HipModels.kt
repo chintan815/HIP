@@ -45,6 +45,24 @@ enum class PaymentStatus(val code: String) {
     }
 }
 
+enum class PaymentMethod(val code: String) {
+    CASH("CASH"),
+    UPI("UPI");
+
+    companion object {
+        fun fromCode(raw: String?): PaymentMethod =
+            entries.firstOrNull { it.code.equals(raw, ignoreCase = true) } ?: CASH
+    }
+}
+
+@Keep
+@IgnoreExtraProperties
+data class PaymentEntry(
+    val amount: Double = 0.0,
+    val method: String = PaymentMethod.CASH.code,
+    val dateKey: String = ""
+)
+
 enum class PdfFormat {
     A4,
     THERMAL_80MM
@@ -117,6 +135,21 @@ data class UserProfile(
 
     val effectiveWhatsAppApp: WhatsAppAppPreference
         get() = WhatsAppAppPreference.fromCode(whatsappApp)
+
+    val hasUnlimitedBills: Boolean
+        get() = proEnabled
+
+    val isStarterPlan: Boolean
+        get() = proEnabled && proPlanId.equals("hip_starter_monthly", ignoreCase = true)
+
+    val hasProFeatures: Boolean
+        get() = proEnabled && !isStarterPlan
+
+    // Free plan (10 bills/month) includes all features to try the app.
+    // Starter ₹49/month unlocks unlimited Estimate bills, UPI QR, A4 PDF & WhatsApp share only.
+    // Pro Monthly ₹99 / Yearly ₹999 unlocks everything.
+    val canUseProFeatures: Boolean
+        get() = !isStarterPlan
 }
 
 @Keep
@@ -136,7 +169,9 @@ data class ShopProduct(
     val userId: String = "",
     val name: String = "",
     val rate: Double = 0.0,
+    val purchasePrice: Double = 0.0,
     val unit: String = "pcs",
+    val barcode: String = "",
     val imageBase64: String = "",
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
@@ -159,6 +194,9 @@ data class Invoice(
     val gstAmount: Double = 0.0,
     val discountAmount: Double = 0.0,
     val grandTotal: Double = 0.0,
+    val paidAmount: Double = 0.0,
+    val remainingAmount: Double = 0.0,
+    val paymentHistory: List<PaymentEntry> = emptyList(),
     val upiUri: String = "",
     val dateKey: String = "",
     val monthKey: String = "",
@@ -167,7 +205,28 @@ data class Invoice(
     val notes: String = "",
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
-)
+) {
+    val isPaid: Boolean
+        get() = PaymentStatus.fromCode(paymentStatus) == PaymentStatus.PAID
+
+    val effectivePaidAmount: Double
+        get() = if (isPaid) {
+            round2(grandTotal.coerceAtLeast(0.0))
+        } else {
+            val fromHistory = if (paidAmount > 0.0) paidAmount else paymentHistory.sumOf { it.amount }
+            round2(fromHistory.coerceIn(0.0, grandTotal.coerceAtLeast(0.0)))
+        }
+
+    val effectiveRemainingAmount: Double
+        get() = if (isPaid) {
+            0.0
+        } else {
+            round2((grandTotal - effectivePaidAmount).coerceAtLeast(0.0))
+        }
+
+    val hasPartialPayment: Boolean
+        get() = !isPaid && effectivePaidAmount > 0.01 && effectiveRemainingAmount > 0.01
+}
 
 data class DraftLineItem(
     val key: String = UUID.randomUUID().toString(),

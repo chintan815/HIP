@@ -3,4 +3,10 @@
     <cache-path
         name="invoices"
         path="invoices/" />
+    <cache-path
+        name="reports"
+        path="reports/" />
+    <cache-path
+        name="parchee"
+        path="parchee/" />
 </paths>

@@ -23,6 +23,12 @@ enum class SubscriptionPlan(
     val amountPaise: Int,
     val durationDays: Int
 ) {
+    STARTER_MONTHLY(
+        id = "hip_starter_monthly",
+        priceInr = 49,
+        amountPaise = 4900,
+        durationDays = 30
+    ),
     MONTHLY(
         id = "hip_pro_monthly",
         priceInr = 99,
@@ -130,6 +136,7 @@ object RazorpaySubscriptionManager {
             checkout.setKeyID(keyId)
 
             val description = when (plan) {
+                SubscriptionPlan.STARTER_MONTHLY -> "HIP Starter Monthly Plan (₹49/month)"
                 SubscriptionPlan.MONTHLY -> "HIP Pro Monthly Subscription (₹99/month)"
                 SubscriptionPlan.YEARLY -> "HIP Pro Yearly Subscription (₹999/year)"
             }

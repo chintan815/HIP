@@ -82,6 +82,7 @@ fun HipTopBar(
     strings: HipStrings,
     activeLanguage: AppLanguage,
     proEnabled: Boolean,
+    isStarterPlan: Boolean = false,
     onLanguageSelected: (AppLanguage) -> Unit,
     onProBadgeClick: () -> Unit,
     modifier: Modifier = Modifier
@@ -128,9 +129,24 @@ fun HipTopBar(
                             maxLines = 1
                         )
                         Spacer(Modifier.width(6.dp))
+                        val badgeBg = when {
+                            isStarterPlan -> RoyalBlueContainer
+                            proEnabled -> EmeraldAction
+                            else -> AmberProContainer
+                        }
+                        val badgeFg = when {
+                            isStarterPlan -> RoyalBluePrimary
+                            proEnabled -> Color.White
+                            else -> OnAmberProContainer
+                        }
+                        val badgeText = when {
+                            isStarterPlan -> strings.starterActiveBadge
+                            proEnabled -> strings.proActiveBadge
+                            else -> strings.proBadge
+                        }
                         Surface(
                             shape = RoundedCornerShape(50),
-                            color = if (proEnabled) EmeraldAction else AmberProContainer,
+                            color = badgeBg,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(50))
                                 .clickable(onClick = onProBadgeClick)
@@ -142,15 +158,15 @@ fun HipTopBar(
                             ) {
                                 Icon(
                                     imageVector = Icons.Filled.WorkspacePremium,
-                                    contentDescription = strings.proBadge,
-                                    tint = if (proEnabled) Color.White else OnAmberProContainer,
+                                    contentDescription = badgeText,
+                                    tint = badgeFg,
                                     modifier = Modifier.size(12.dp)
                                 )
                                 Spacer(Modifier.width(3.dp))
                                 Text(
-                                    text = if (proEnabled) strings.proActiveBadge else strings.proBadge,
+                                    text = badgeText,
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = if (proEnabled) Color.White else OnAmberProContainer,
+                                    color = badgeFg,
                                     fontWeight = FontWeight.Bold,
                                     maxLines = 1
                                 )
@@ -405,6 +421,7 @@ fun HipProUpgradeModal(
     proValidUntilKey: String,
     monthlyBillCount: Int,
     limitTriggered: Boolean,
+    featureLockMessage: String? = null,
     onShowMessage: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -412,7 +429,10 @@ fun HipProUpgradeModal(
     val activity = remember(context) { context.findActivity() }
     var selectedPlan by remember {
         mutableStateOf(
-            SubscriptionPlan.fromId(proPlanId) ?: SubscriptionPlan.MONTHLY
+            when {
+                !featureLockMessage.isNullOrBlank() -> SubscriptionPlan.MONTHLY
+                else -> SubscriptionPlan.fromId(proPlanId) ?: SubscriptionPlan.MONTHLY
+            }
         )
     }
     var activeLegalPage by remember { mutableStateOf<LegalPolicyPage?>(null) }
@@ -438,7 +458,7 @@ fun HipProUpgradeModal(
             elevation = CardDefaults.cardElevation(defaultElevation = 8.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 18.dp, vertical = 20.dp)
+                .padding(horizontal = 16.dp, vertical = 18.dp)
                 .testTag("hip_pro_modal")
         ) {
             Column(
@@ -455,7 +475,7 @@ fun HipProUpgradeModal(
                                 listOf(RoyalBluePrimary, RoyalBlueDark)
                             )
                         )
-                        .padding(horizontal = 20.dp, vertical = 18.dp)
+                        .padding(horizontal = 20.dp, vertical = 16.dp)
                 ) {
                     Column(modifier = Modifier.padding(end = 36.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -472,11 +492,15 @@ fun HipProUpgradeModal(
                                 color = Color.White
                             )
                         }
-                        Spacer(Modifier.height(6.dp))
+                        Spacer(Modifier.height(4.dp))
                         Text(
-                            text = if (limitTriggered) strings.freeLimitReachedBody else strings.proModalSubtitle,
+                            text = when {
+                                !featureLockMessage.isNullOrBlank() -> featureLockMessage
+                                limitTriggered -> strings.freeLimitReachedBody
+                                else -> strings.proModalSubtitle
+                            },
                             style = MaterialTheme.typography.bodySmall,
-                            color = Color.White.copy(alpha = 0.88f)
+                            color = Color.White.copy(alpha = 0.9f)
                         )
                         if (isRazorpayTestMode) {
                             Spacer(Modifier.height(8.dp))
@@ -511,52 +535,24 @@ fun HipProUpgradeModal(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(20.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    // Signed-In Account Card so user clearly sees which account is upgrading
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                        border = BorderStroke(1.dp, BorderHairline),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("pro_account_info_card")
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
-                        ) {
-                            Text(
-                                text = strings.proAccountHeader,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Text(
-                                text = listOfNotNull(
-                                    shopName?.takeIf { it.isNotBlank() },
-                                    userDisplayName?.takeIf { it.isNotBlank() }
-                                ).distinct().joinToString(" • ").ifBlank {
-                                    userEmail ?: "Google Account"
-                                },
-                                style = MaterialTheme.typography.titleSmall,
-                                color = RoyalBluePrimary,
-                                fontWeight = FontWeight.Bold
-                            )
-                            if (!userEmail.isNullOrBlank()) {
-                                Text(
-                                    text = userEmail,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    }
-
                     // Quota or Active Subscription Receipt Pill
+                    val isStarterActive = proEnabled && proPlanId.equals(SubscriptionPlan.STARTER_MONTHLY.id, ignoreCase = true)
+                    val statusBg = when {
+                        isStarterActive -> RoyalBlueContainer
+                        proEnabled -> EmeraldContainer
+                        else -> AmberProContainer.copy(alpha = 0.65f)
+                    }
+                    val statusFg = when {
+                        isStarterActive -> RoyalBluePrimary
+                        proEnabled -> OnEmeraldContainer
+                        else -> OnAmberProContainer
+                    }
                     Surface(
                         shape = RoundedCornerShape(12.dp),
-                        color = if (proEnabled) EmeraldContainer else AmberProContainer.copy(alpha = 0.65f),
+                        color = statusBg,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(
@@ -565,82 +561,116 @@ fun HipProUpgradeModal(
                         ) {
                             Text(
                                 text = if (proEnabled) {
+                                    val activeBadge = if (isStarterActive) {
+                                        strings.starterActiveBadge
+                                    } else {
+                                        strings.proActiveBadge
+                                    }
                                     val activePlanLabel = when (SubscriptionPlan.fromId(proPlanId)) {
+                                        SubscriptionPlan.STARTER_MONTHLY -> strings.planStarterPrice
                                         SubscriptionPlan.YEARLY -> strings.planYearlyPrice
                                         SubscriptionPlan.MONTHLY -> strings.planMonthlyPrice
                                         null -> strings.proPriceLabel
                                     }
-                                    "${strings.proActiveBadge} • $activePlanLabel"
+                                    "$activeBadge • $activePlanLabel"
                                 } else {
                                     String.format(strings.freeQuotaBanner, monthlyBillCount)
                                 },
                                 style = MaterialTheme.typography.labelLarge,
-                                color = if (proEnabled) OnEmeraldContainer else OnAmberProContainer,
+                                color = statusFg,
                                 fontWeight = FontWeight.Bold
                             )
                             if (proEnabled && proValidUntilKey.isNotBlank()) {
                                 Text(
                                     text = String.format(strings.proValidUntilLabel, proValidUntilKey),
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = OnEmeraldContainer
+                                    color = statusFg
                                 )
                             }
                             if (proEnabled && proPaymentId.isNotBlank()) {
                                 Text(
                                     text = String.format(strings.proReceiptIdLabel, proPaymentId),
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = OnEmeraldContainer.copy(alpha = 0.85f)
+                                    color = statusFg.copy(alpha = 0.85f)
                                 )
                             }
                         }
                     }
 
-                    // Subscription Plan Selector (Monthly ₹99 vs Yearly ₹999)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    // Free Plan reference row
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                        border = BorderStroke(1.dp, BorderHairline),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        SubscriptionPlanOptionCard(
-                            title = strings.planMonthlyTitle,
-                            price = strings.planMonthlyPrice,
-                            badge = null,
-                            selected = selectedPlan == SubscriptionPlan.MONTHLY,
-                            onClick = { selectedPlan = SubscriptionPlan.MONTHLY },
+                        Row(
                             modifier = Modifier
-                                .weight(1f)
-                                .testTag("plan_monthly_card")
-                        )
-                        SubscriptionPlanOptionCard(
-                            title = strings.planYearlyTitle,
-                            price = strings.planYearlyPrice,
-                            badge = strings.planBestValueBadge,
-                            selected = selectedPlan == SubscriptionPlan.YEARLY,
-                            onClick = { selectedPlan = SubscriptionPlan.YEARLY },
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("plan_yearly_card")
-                        )
-                    }
-
-                    // Feature checklist
-                    listOf(strings.proFeature1, strings.proFeature2, strings.proFeature3).forEach { feat ->
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Filled.CheckCircle,
-                                contentDescription = null,
-                                tint = EmeraldAction,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(Modifier.width(10.dp))
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = strings.planFreeTitle,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = strings.planFreeDesc,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
                             Text(
-                                text = feat,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurface
+                                text = strings.planFreePrice,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                     }
 
-                    // Primary Razorpay Checkout Button
+                    // 3-Tier Paid Plan Selector Cards
+                    SubscriptionPlanTierCard(
+                        title = strings.planStarterTitle,
+                        price = strings.planStarterPrice,
+                        description = strings.planStarterDesc,
+                        badge = strings.planStarterBadge,
+                        badgeColor = RoyalBlueContainer,
+                        badgeTextColor = RoyalBluePrimary,
+                        selected = selectedPlan == SubscriptionPlan.STARTER_MONTHLY,
+                        onClick = { selectedPlan = SubscriptionPlan.STARTER_MONTHLY },
+                        modifier = Modifier.testTag("plan_starter_card")
+                    )
+
+                    SubscriptionPlanTierCard(
+                        title = strings.planProMonthlyTitle,
+                        price = strings.planMonthlyPrice,
+                        description = strings.planProMonthlyDesc,
+                        badge = strings.planPopularBadge,
+                        badgeColor = AmberProContainer,
+                        badgeTextColor = OnAmberProContainer,
+                        selected = selectedPlan == SubscriptionPlan.MONTHLY,
+                        onClick = { selectedPlan = SubscriptionPlan.MONTHLY },
+                        modifier = Modifier.testTag("plan_monthly_card")
+                    )
+
+                    SubscriptionPlanTierCard(
+                        title = strings.planProYearlyTitle,
+                        price = strings.planYearlyPrice,
+                        description = strings.planProYearlyDesc,
+                        badge = strings.planBestValueBadge,
+                        badgeColor = EmeraldContainer,
+                        badgeTextColor = OnEmeraldContainer,
+                        selected = selectedPlan == SubscriptionPlan.YEARLY,
+                        onClick = { selectedPlan = SubscriptionPlan.YEARLY },
+                        modifier = Modifier.testTag("plan_yearly_card")
+                    )
+
+                    // Primary Dynamic Razorpay Checkout Button
                     Button(
                         onClick = {
                             if (!isRazorpayConfigured) {
@@ -732,29 +762,33 @@ fun HipProUpgradeModal(
 }
 
 @Composable
-private fun SubscriptionPlanOptionCard(
+private fun SubscriptionPlanTierCard(
     title: String,
     price: String,
+    description: String,
     badge: String?,
+    badgeColor: Color,
+    badgeTextColor: Color,
     selected: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Surface(
         shape = RoundedCornerShape(14.dp),
-        color = if (selected) RoyalBlueContainer.copy(alpha = 0.7f) else MaterialTheme.colorScheme.surface,
+        color = if (selected) RoyalBlueContainer.copy(alpha = 0.55f) else MaterialTheme.colorScheme.surface,
         border = BorderStroke(
             width = if (selected) 2.dp else 1.dp,
             color = if (selected) RoyalBluePrimary else BorderHairline
         ),
         modifier = modifier
+            .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
             .clickable(onClick = onClick)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 12.dp),
+                .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Row(
@@ -762,46 +796,54 @@ private fun SubscriptionPlanOptionCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (selected) RoyalBluePrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier.weight(1f)
-                )
-                if (selected) {
+                ) {
                     Icon(
                         imageVector = Icons.Filled.CheckCircle,
                         contentDescription = null,
-                        tint = RoyalBluePrimary,
-                        modifier = Modifier.size(16.dp)
+                        tint = if (selected) RoyalBluePrimary else MaterialTheme.colorScheme.outlineVariant,
+                        modifier = Modifier.size(18.dp)
                     )
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = if (selected) RoyalBluePrimary else MaterialTheme.colorScheme.onSurface,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (!badge.isNullOrBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = badgeColor
+                        ) {
+                            Text(
+                                text = badge,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = badgeTextColor,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
                 }
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = price,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = if (selected) RoyalBluePrimary else MaterialTheme.colorScheme.onSurface,
+                    fontWeight = FontWeight.ExtraBold
+                )
             }
             Text(
-                text = price,
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onSurface,
-                fontWeight = FontWeight.ExtraBold
+                text = description,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 24.dp)
             )
-            if (!badge.isNullOrBlank()) {
-                Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = EmeraldContainer
-                ) {
-                    Text(
-                        text = badge,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = OnEmeraldContainer,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                    )
-                }
-            } else {
-                Spacer(Modifier.height(20.dp))
-            }
         }
     }
 }

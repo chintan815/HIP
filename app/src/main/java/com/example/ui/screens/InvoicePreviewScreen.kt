@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.AddCircleOutline
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.NotificationsActive
@@ -58,10 +59,13 @@ import androidx.compose.ui.unit.dp
 import com.example.data.localization.HipStrings
 import com.example.data.model.BillType
 import com.example.data.model.Invoice
+import com.example.data.model.PaymentMethod
 import com.example.data.model.PaymentStatus
 import com.example.data.model.PdfFormat
 import com.example.data.model.UserProfile
 import com.example.ui.components.DynamicUpiQrCard
+import com.example.ui.components.PaymentHistoryLogCard
+import com.example.ui.components.RecordPaymentDialog
 import com.example.ui.theme.AmberPro
 import com.example.ui.theme.AmberProContainer
 import com.example.ui.theme.AmountDisplayStyle
@@ -88,22 +92,33 @@ fun InvoicePreviewScreen(
     pdfFormat: PdfFormat,
     onSelectPdfFormat: (PdfFormat) -> Unit,
     onMarkPaid: () -> Unit,
+    onRecordPayment: (amount: Double, method: PaymentMethod, dateKey: String) -> Unit,
     onReminderSent: () -> Unit,
+    onOpenProUpgradeForFeature: (String) -> Unit = {},
     onShowMessage: (String) -> Unit,
     onBack: () -> Unit,
     onCreateNewBill: () -> Unit
 ) {
     val context = LocalContext.current
-    val isPaid = PaymentStatus.fromCode(invoice.paymentStatus) == PaymentStatus.PAID
+    val canUsePro = profile?.canUseProFeatures != false
+    val effectivePdfFormat = if (!canUsePro && pdfFormat == PdfFormat.THERMAL_80MM) {
+        PdfFormat.A4
+    } else {
+        pdfFormat
+    }
+    val isPaid = invoice.isPaid
+    val remainingBalance = invoice.effectiveRemainingAmount
+    val paidAmount = invoice.effectivePaidAmount
+    val qrPayAmount = if (isPaid) invoice.grandTotal else remainingBalance
     val isTaxInvoice = BillType.fromCode(invoice.billType) == BillType.TAX_INVOICE
     val shopName = InvoiceShareUtils.resolveShopName(invoice, profile)
     val effectiveUpiId = invoice.shopUpiId.trim().takeIf { it.contains("@") }
         ?: profile?.upiId?.trim().takeIf { it?.contains("@") == true }.orEmpty()
-    val effectiveUpiUri = if (effectiveUpiId.contains("@")) {
+    val effectiveUpiUri = if (effectiveUpiId.contains("@") && qrPayAmount > 0.0) {
         UpiQrUtils.buildDynamicUpiUri(
             upiId = effectiveUpiId,
             shopName = shopName,
-            amount = invoice.grandTotal,
+            amount = qrPayAmount,
             billNumber = invoice.billNumber
         )
     } else {
@@ -114,6 +129,19 @@ fun InvoicePreviewScreen(
     val reminderDue = !isPaid && InvoiceShareUtils.isReminderDue(invoice, reminderIntervalDays)
     val remindedToday = !isPaid && InvoiceShareUtils.wasRemindedToday(invoice)
     var showMarkPaidDialog by remember { mutableStateOf(false) }
+    var showRecordPaymentDialog by remember { mutableStateOf(false) }
+
+    if (showRecordPaymentDialog && !isPaid) {
+        RecordPaymentDialog(
+            invoice = invoice,
+            strings = strings,
+            onDismiss = { showRecordPaymentDialog = false },
+            onSave = { amt, method, dateKey ->
+                showRecordPaymentDialog = false
+                onRecordPayment(amt, method, dateKey)
+            }
+        )
+    }
 
     if (showMarkPaidDialog && !isPaid) {
         AlertDialog(
@@ -225,13 +253,58 @@ fun InvoicePreviewScreen(
                             )
                             Spacer(Modifier.width(6.dp))
                             Text(
-                                text = "${strings.statusPending} • ${strings.markPaidBtn}",
+                                text = if (invoice.hasPartialPayment) {
+                                    "${strings.statusPartial} • ${strings.markPaidBtn}"
+                                } else {
+                                    "${strings.statusPending} • ${strings.markPaidBtn}"
+                                },
                                 style = MaterialTheme.typography.labelMedium,
                                 color = OnAmberProContainer,
                                 fontWeight = FontWeight.Bold
                             )
                         }
                     }
+                }
+            }
+
+            // Record Payment (Jama-Udhaar) quick CTA when unpaid (Locked under Pro for Starter ₹49; unlocked for Free 10-bill trial & Pro)
+            if (!isPaid) {
+                Button(
+                    onClick = {
+                        if (canUsePro) {
+                            showRecordPaymentDialog = true
+                        } else {
+                            onOpenProUpgradeForFeature(
+                                String.format(strings.proFeatureLockedUpgrade, strings.recordPaymentBtn)
+                            )
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (canUsePro) EmeraldAction else AmberPro
+                    ),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("record_payment_button")
+                ) {
+                    Icon(
+                        imageVector = if (canUsePro) Icons.Filled.AccountBalanceWallet else Icons.Filled.Lock,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = if (canUsePro) {
+                            "${strings.recordPaymentBtn} (${strings.remainingBalanceLabel}: ${IndianCurrencyFormatter.formatInr(remainingBalance)})"
+                        } else {
+                            "${strings.recordPaymentBtn} • ${strings.proOnlyBadge}"
+                        },
+                        style = MaterialTheme.typography.labelLarge,
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
             }
 
@@ -473,6 +546,22 @@ fun InvoicePreviewScreen(
                                     color = EmeraldAction
                                 )
                             }
+                            if (!isPaid && paidAmount > 0.0) {
+                                HorizontalDivider(
+                                    color = BorderHairline.copy(alpha = 0.7f),
+                                    modifier = Modifier.padding(vertical = 4.dp)
+                                )
+                                PreviewTotalRow(
+                                    label = strings.paidAmountLabel,
+                                    value = IndianCurrencyFormatter.formatInr(paidAmount),
+                                    valueColor = EmeraldAction
+                                )
+                                PreviewTotalRow(
+                                    label = strings.remainingBalanceLabel,
+                                    value = IndianCurrencyFormatter.formatInr(remainingBalance),
+                                    valueColor = AmberPro
+                                )
+                            }
                         }
 
                         // Total Amount in Words
@@ -497,16 +586,30 @@ fun InvoicePreviewScreen(
                             }
                         }
 
-                        // Live Dynamic UPI QR Code with PAID stamp overlay when marked paid
+                        // Live Dynamic UPI QR Code strictly matching Remaining Balance when pending
                         DynamicUpiQrCard(
                             upiUri = effectiveUpiUri,
                             upiId = effectiveUpiId,
-                            grandTotal = invoice.grandTotal,
-                            strings = strings,
+                            grandTotal = qrPayAmount,
+                            strings = if (!isPaid && invoice.hasPartialPayment) {
+                                object : HipStrings by strings {
+                                    override val scanToPaySubtitle: String = strings.qrBalanceSubtitle
+                                }
+                            } else {
+                                strings
+                            },
                             isPaid = isPaid
                         )
                     }
                 }
+            }
+
+            // Payment History Log (Jama-Udhaar entries)
+            if (invoice.paymentHistory.isNotEmpty()) {
+                PaymentHistoryLogCard(
+                    history = invoice.paymentHistory,
+                    strings = strings
+                )
             }
 
             // Pending Payment Reminder Card (WhatsApp QR Reminder + Text/SMS Reminder)
@@ -685,30 +788,40 @@ fun InvoicePreviewScreen(
                     ) {
                         FormatSegmentButton(
                             label = strings.pdfFormatA4,
-                            selected = pdfFormat == PdfFormat.A4,
+                            selected = effectivePdfFormat == PdfFormat.A4,
+                            locked = false,
                             onClick = { onSelectPdfFormat(PdfFormat.A4) },
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("pdf_format_a4_toggle")
                         )
                         FormatSegmentButton(
-                            label = strings.pdfFormatThermal,
-                            selected = pdfFormat == PdfFormat.THERMAL_80MM,
-                            onClick = { onSelectPdfFormat(PdfFormat.THERMAL_80MM) },
+                            label = if (canUsePro) strings.pdfFormatThermal else "${strings.pdfFormatThermal} • ${strings.proOnlyBadge}",
+                            selected = canUsePro && effectivePdfFormat == PdfFormat.THERMAL_80MM,
+                            locked = !canUsePro,
+                            onClick = {
+                                if (canUsePro) {
+                                    onSelectPdfFormat(PdfFormat.THERMAL_80MM)
+                                } else {
+                                    onOpenProUpgradeForFeature(
+                                        String.format(strings.proFeatureLockedUpgrade, strings.pdfFormatThermal)
+                                    )
+                                }
+                            },
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("pdf_format_thermal_toggle")
                         )
                     }
 
-                    // One-Click Action 1: Download / Share PDF
+                    // One-Click Action 1: Download / Share PDF (Strictly uses A4 for Starter ₹49)
                     Button(
                         onClick = {
                             val result = InvoiceShareUtils.generateAndSharePdf(
                                 context = context,
                                 invoice = invoice,
                                 profile = profile,
-                                format = pdfFormat,
+                                format = effectivePdfFormat,
                                 strings = strings
                             )
                             result.onSuccess {
@@ -731,7 +844,7 @@ fun InvoicePreviewScreen(
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = "${strings.downloadPdfBtn} (${if (pdfFormat == PdfFormat.A4) "A4" else "80mm"})",
+                            text = "${strings.downloadPdfBtn} (${if (effectivePdfFormat == PdfFormat.A4) "A4" else "80mm"})",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold
                         )
@@ -796,28 +909,55 @@ fun InvoicePreviewScreen(
 private fun FormatSegmentButton(
     label: String,
     selected: Boolean,
+    locked: Boolean = false,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Surface(
         shape = RoundedCornerShape(12.dp),
-        color = if (selected) RoyalBluePrimary else MaterialTheme.colorScheme.surfaceVariant,
-        border = BorderStroke(1.dp, if (selected) RoyalBluePrimary else BorderHairline),
+        color = when {
+            locked -> AmberProContainer.copy(alpha = 0.55f)
+            selected -> RoyalBluePrimary
+            else -> MaterialTheme.colorScheme.surfaceVariant
+        },
+        border = BorderStroke(
+            1.dp,
+            when {
+                locked -> AmberPro.copy(alpha = 0.55f)
+                selected -> RoyalBluePrimary
+                else -> BorderHairline
+            }
+        ),
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
             .clickable(onClick = onClick)
     ) {
-        Box(
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(vertical = 10.dp),
-            contentAlignment = Alignment.Center
+                .padding(horizontal = 8.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
         ) {
+            if (locked) {
+                Icon(
+                    imageVector = Icons.Filled.Lock,
+                    contentDescription = null,
+                    tint = OnAmberProContainer,
+                    modifier = Modifier.size(14.dp)
+                )
+                Spacer(Modifier.width(4.dp))
+            }
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelMedium,
-                color = if (selected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
-                fontWeight = FontWeight.Bold
+                color = when {
+                    locked -> OnAmberProContainer
+                    selected -> Color.White
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                },
+                fontWeight = FontWeight.Bold,
+                maxLines = 1
             )
         }
     }

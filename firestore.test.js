@@ -198,6 +198,17 @@ test("UserProfile: owner create, get, and valid partial updates succeed", async 
     })
   );
 
+  // Action 3b: Activate Starter Monthly plan (₹49)
+  await assertSucceeds(
+    profileRef.update({
+      proEnabled: true,
+      proPlanId: "hip_starter_monthly",
+      proPaymentId: "pay_RzpStarter49",
+      proValidUntilKey: "2027-01-11",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
   // Reject invalid subscription plan ID or malformed expiry date
   await assertFails(
     profileRef.update({
@@ -305,9 +316,33 @@ test("Invoices: owner create, list, status toggle, edit, and delete succeed", as
     })
   );
 
+  // Action 1b: Record a partial payment (Jama-Udhaar) while PENDING
+  await assertSucceeds(
+    invRef.update({
+      paidAmount: 5000,
+      remainingAmount: 17260,
+      paymentHistory: [{ amount: 5000, method: "UPI", dateKey: "2026-12-14" }],
+      paymentStatus: "PENDING",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Reject decreasing paidAmount (monotonic payment enforcement)
+  await assertFails(
+    invRef.update({
+      paidAmount: 2000,
+      remainingAmount: 20260,
+      paymentHistory: [{ amount: 2000, method: "CASH", dateKey: "2026-12-14" }],
+      paymentStatus: "PENDING",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
   // Action 1: Mark PENDING invoice as PAID (allowed)
   await assertSucceeds(
     invRef.update({
+      paidAmount: 22260,
+      remainingAmount: 0,
       paymentStatus: "PAID",
       updatedAt: new Date(Date.now() - 1000),
     })
@@ -420,13 +455,31 @@ test("Products: owner CRUD succeeds and invalid payloads or cross-user access ar
   await assertSucceeds(prodRef.get());
   await assertSucceeds(aliceProducts.orderBy("name", "asc").get());
 
-  // Update product name, rate, unit, and photo
+  // Update product name, rate, optional purchasePrice, unit, barcode, and photo
   await assertSucceeds(
     prodRef.update({
       name: "Premium Grey Kapda",
       rate: 48,
+      purchasePrice: 32.5,
       unit: "meter",
+      barcode: "8901234567890",
       imageBase64: "/9j/4AAQSkZJRgABAQ==",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Reject negative purchasePrice
+  await assertFails(
+    prodRef.update({
+      purchasePrice: -5,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Reject oversized barcode (> 64 chars)
+  await assertFails(
+    prodRef.update({
+      barcode: "1".repeat(65),
       updatedAt: new Date(Date.now() - 1000),
     })
   );

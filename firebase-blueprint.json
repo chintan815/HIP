@@ -67,8 +67,8 @@
         },
         "proPlanId": {
           "type": "string",
-          "enum": ["", "hip_pro_monthly", "hip_pro_yearly", "demo"],
-          "description": "Active HIP Pro subscription plan identifier."
+          "enum": ["", "hip_starter_monthly", "hip_pro_monthly", "hip_pro_yearly", "demo"],
+          "description": "Active HIP Starter or Pro subscription plan identifier."
         },
         "proPaymentId": {
           "type": "string",
@@ -184,6 +184,18 @@
           "type": "number",
           "description": "Final payable Grand Total in INR."
         },
+        "paidAmount": {
+          "type": "number",
+          "description": "Cumulative received payment amount (Jama) in INR."
+        },
+        "remainingAmount": {
+          "type": "number",
+          "description": "Remaining balance (Udhaar) in INR synced with the dynamic UPI QR amount."
+        },
+        "paymentHistory": {
+          "type": "array",
+          "description": "Bounded list (0..50) of partial payment entries with amount, method (CASH/UPI), and dateKey."
+        },
         "upiUri": {
           "type": "string",
           "description": "Pre-filled dynamic UPI payment URI encoded into the QR code."
@@ -257,11 +269,19 @@
         },
         "rate": {
           "type": "number",
-          "description": "Default unit rate in INR (> 0)."
+          "description": "Default selling unit rate in INR (> 0)."
+        },
+        "purchasePrice": {
+          "type": "number",
+          "description": "Optional purchase cost price per unit in INR (>= 0) for estimated profit tracking."
         },
         "unit": {
           "type": "string",
           "description": "Unit of measure (e.g. pcs, meter, kg, box, set)."
+        },
+        "barcode": {
+          "type": "string",
+          "description": "Optional retail product barcode (EAN-13, EAN-8, UPC, Code-128, QR; <= 64 chars)."
         },
         "imageBase64": {
           "type": "string",

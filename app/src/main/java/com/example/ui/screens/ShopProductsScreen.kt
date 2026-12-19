@@ -1,9 +1,12 @@
 package com.example.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -37,6 +40,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Inventory2
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -80,6 +84,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.example.data.localization.HipStrings
 import com.example.data.model.COMMON_UNITS
 import com.example.data.model.ShopProduct
+import com.example.ui.components.BarcodeScannerDialog
 import com.example.ui.theme.BorderHairline
 import com.example.ui.theme.EmeraldAction
 import com.example.ui.theme.EmeraldContainer
@@ -105,7 +110,9 @@ fun ShopProductsScreen(
         productId: String?,
         name: String,
         rateText: String,
+        purchasePriceText: String,
         unit: String,
+        barcode: String,
         imageBase64: String,
         onSaved: () -> Unit
     ) -> Unit,
@@ -115,34 +122,94 @@ fun ShopProductsScreen(
 ) {
     BackHandler(onBack = onBack)
 
+    val context = LocalContext.current
     var showEditorDialog by remember { mutableStateOf(false) }
     var editingProduct by remember { mutableStateOf<ShopProduct?>(null) }
+    var prefilledBarcode by remember { mutableStateOf("") }
     var productPendingDelete by remember { mutableStateOf<ShopProduct?>(null) }
+    var showMainBarcodeScanner by remember { mutableStateOf(false) }
 
-    val totalCount = (productsState as? CloudDataState.Success)?.data?.size ?: 0
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            showMainBarcodeScanner = true
+        } else {
+            onShowMessage(strings.barcodeCameraPermissionMsg)
+        }
+    }
+
+    val openBarcodeScanner: () -> Unit = {
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            showMainBarcodeScanner = true
+        } else {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    val allProducts = (productsState as? CloudDataState.Success)?.data.orEmpty()
+    val totalCount = allProducts.size
+
+    if (showMainBarcodeScanner) {
+        BarcodeScannerDialog(
+            strings = strings,
+            onBarcodeScanned = { code ->
+                showMainBarcodeScanner = false
+                val existing = allProducts.firstOrNull {
+                    it.barcode.isNotBlank() && it.barcode.equals(code, ignoreCase = true)
+                }
+                if (existing != null) {
+                    onShowMessage(strings.barcodeProductExistsMsg)
+                    editingProduct = existing
+                    prefilledBarcode = existing.barcode
+                } else {
+                    onShowMessage(String.format(strings.barcodeScannedMsg, code))
+                    editingProduct = null
+                    prefilledBarcode = code
+                }
+                showEditorDialog = true
+            },
+            onEnterManually = {
+                showMainBarcodeScanner = false
+                editingProduct = null
+                prefilledBarcode = ""
+                showEditorDialog = true
+            },
+            onDismiss = { showMainBarcodeScanner = false }
+        )
+    }
 
     if (showEditorDialog) {
         ProductEditorDialog(
             strings = strings,
             existingProduct = editingProduct,
+            initialBarcode = prefilledBarcode,
             isSaving = isSavingProduct,
             onDismiss = {
                 if (!isSavingProduct) {
                     showEditorDialog = false
                     editingProduct = null
+                    prefilledBarcode = ""
                 }
             },
             onShowMessage = onShowMessage,
-            onSave = { name, rateText, unit, imageBase64 ->
+            onSave = { name, rateText, purchasePriceText, unit, barcode, imageBase64 ->
                 onSaveProduct(
                     editingProduct?.id?.takeIf { it.isNotBlank() },
                     name,
                     rateText,
+                    purchasePriceText,
                     unit,
+                    barcode,
                     imageBase64
                 ) {
                     showEditorDialog = false
                     editingProduct = null
+                    prefilledBarcode = ""
                 }
             }
         )
@@ -226,6 +293,7 @@ fun ShopProductsScreen(
                 Button(
                     onClick = {
                         editingProduct = null
+                        prefilledBarcode = ""
                         showEditorDialog = true
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = EmeraldAction),
@@ -278,44 +346,73 @@ fun ShopProductsScreen(
                 }
             }
 
-            // Product Search Input
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = onSearchQueryChanged,
-                placeholder = { Text(strings.searchProductsPlaceholder, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                leadingIcon = {
-                    Icon(
-                        imageVector = Icons.Filled.Search,
-                        contentDescription = null,
-                        tint = RoyalBluePrimary
-                    )
-                },
-                trailingIcon = {
-                    if (searchQuery.isNotEmpty()) {
-                        IconButton(
-                            onClick = { onSearchQueryChanged("") },
-                            modifier = Modifier.testTag("clear_product_search_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Close,
-                                contentDescription = strings.clearDraftBtn,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+            // Product Search Input + Scan Barcode Action (Available on Basic/Starter, Free & Pro)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = onSearchQueryChanged,
+                    placeholder = { Text(strings.searchProductsPlaceholder, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Filled.Search,
+                            contentDescription = null,
+                            tint = RoyalBluePrimary
+                        )
+                    },
+                    trailingIcon = {
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(
+                                onClick = { onSearchQueryChanged("") },
+                                modifier = Modifier.testTag("clear_product_search_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Close,
+                                    contentDescription = strings.clearDraftBtn,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = Color.White,
+                        unfocusedContainerColor = Color.White,
+                        focusedBorderColor = RoyalBluePrimary,
+                        unfocusedBorderColor = BorderHairline
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("product_search_input")
+                )
+
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = RoyalBluePrimary,
+                    modifier = Modifier
+                        .height(56.dp)
+                        .widthIn(min = 56.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable(onClick = openBarcodeScanner)
+                        .testTag("scan_product_barcode_button")
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier.padding(horizontal = 14.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.QrCodeScanner,
+                            contentDescription = strings.scanBarcodeBtn,
+                            tint = Color.White,
+                            modifier = Modifier.size(26.dp)
+                        )
                     }
-                },
-                singleLine = true,
-                shape = RoundedCornerShape(14.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = Color.White,
-                    unfocusedContainerColor = Color.White,
-                    focusedBorderColor = RoyalBluePrimary,
-                    unfocusedBorderColor = BorderHairline
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("product_search_input")
-            )
+                }
+            }
 
             // Products List / Loading / Empty
             when (productsState) {
@@ -351,8 +448,10 @@ fun ShopProductsScreen(
                             strings = strings,
                             onAddClick = {
                                 editingProduct = null
+                                prefilledBarcode = ""
                                 showEditorDialog = true
-                            }
+                            },
+                            onScanClick = openBarcodeScanner
                         )
                     } else if (filteredProducts.isEmpty()) {
                         Surface(
@@ -396,6 +495,7 @@ fun ShopProductsScreen(
                                     strings = strings,
                                     onEdit = {
                                         editingProduct = product
+                                        prefilledBarcode = product.barcode
                                         showEditorDialog = true
                                     },
                                     onDelete = { productPendingDelete = product }
@@ -412,7 +512,8 @@ fun ShopProductsScreen(
 @Composable
 private fun EmptyProductsCard(
     strings: HipStrings,
-    onAddClick: () -> Unit
+    onAddClick: () -> Unit,
+    onScanClick: () -> Unit
 ) {
     Card(
         shape = RoundedCornerShape(20.dp),
@@ -455,17 +556,39 @@ private fun EmptyProductsCard(
                 textAlign = TextAlign.Center
             )
             Spacer(Modifier.height(4.dp))
-            Button(
-                onClick = onAddClick,
-                colors = ButtonDefaults.buttonColors(containerColor = EmeraldAction),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier
-                    .height(48.dp)
-                    .testTag("empty_add_product_button")
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(Icons.Filled.Add, contentDescription = null, tint = Color.White)
-                Spacer(Modifier.width(6.dp))
-                Text(strings.addProductBtn.removePrefix("+ "), color = Color.White, fontWeight = FontWeight.Bold)
+                OutlinedButton(
+                    onClick = onScanClick,
+                    border = BorderStroke(1.2.dp, RoyalBluePrimary),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("empty_scan_barcode_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.QrCodeScanner,
+                        contentDescription = null,
+                        tint = RoyalBluePrimary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(strings.scanBarcodeBtn, color = RoyalBluePrimary, fontWeight = FontWeight.Bold)
+                }
+                Button(
+                    onClick = onAddClick,
+                    colors = ButtonDefaults.buttonColors(containerColor = EmeraldAction),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("empty_add_product_button")
+                ) {
+                    Icon(Icons.Filled.Add, contentDescription = null, tint = Color.White)
+                    Spacer(Modifier.width(6.dp))
+                    Text(strings.addProductBtn.removePrefix("+ "), color = Color.White, fontWeight = FontWeight.Bold)
+                }
             }
         }
     }
@@ -538,17 +661,77 @@ private fun ShopProductItemCard(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = EmeraldContainer
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = "${IndianCurrencyFormatter.formatInr(product.rate)} / ${product.unit.ifBlank { "pcs" }}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = OnEmeraldContainer,
-                        fontWeight = FontWeight.ExtraBold,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                    )
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = EmeraldContainer
+                    ) {
+                        Text(
+                            text = "${IndianCurrencyFormatter.formatInr(product.rate)} / ${product.unit.ifBlank { "pcs" }}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = OnEmeraldContainer,
+                            fontWeight = FontWeight.ExtraBold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+                if (product.purchasePrice > 0.0) {
+                    val costStr = if (product.purchasePrice % 1.0 == 0.0) {
+                        product.purchasePrice.toLong().toString()
+                    } else {
+                        String.format(java.util.Locale.US, "%.2f", product.purchasePrice).trimEnd('0').trimEnd('.')
+                    }
+                    val margin = product.rate - product.purchasePrice
+                    val marginStr = if (margin % 1.0 == 0.0) {
+                        margin.toLong().toString()
+                    } else {
+                        String.format(java.util.Locale.US, "%.2f", margin).trimEnd('0').trimEnd('.')
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = String.format(strings.costPriceShort, costStr),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = if (margin >= 0.0) RoyalBlueContainer else ErrorCrimson.copy(alpha = 0.12f)
+                        ) {
+                            Text(
+                                text = String.format(strings.profitMarginBadge, marginStr),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (margin >= 0.0) RoyalBluePrimary else ErrorCrimson,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
+                if (product.barcode.isNotBlank()) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.QrCodeScanner,
+                            contentDescription = null,
+                            tint = RoyalBluePrimary.copy(alpha = 0.75f),
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = product.barcode,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
 
@@ -589,10 +772,11 @@ private fun ShopProductItemCard(
 private fun ProductEditorDialog(
     strings: HipStrings,
     existingProduct: ShopProduct?,
+    initialBarcode: String,
     isSaving: Boolean,
     onDismiss: () -> Unit,
     onShowMessage: (String) -> Unit,
-    onSave: (name: String, rateText: String, unit: String, imageBase64: String) -> Unit
+    onSave: (name: String, rateText: String, purchasePriceText: String, unit: String, barcode: String, imageBase64: String) -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -606,11 +790,46 @@ private fun ProductEditorDialog(
             }.orEmpty()
         )
     }
+    var purchasePriceText by remember(existingProduct) {
+        mutableStateOf(
+            existingProduct?.purchasePrice?.takeIf { it > 0.0 }?.let { p ->
+                if (p % 1.0 == 0.0) p.toLong().toString()
+                else String.format(java.util.Locale.US, "%.2f", p).trimEnd('0').trimEnd('.')
+            }.orEmpty()
+        )
+    }
     var selectedUnit by remember(existingProduct) {
         mutableStateOf(existingProduct?.unit?.ifBlank { "pcs" } ?: "pcs")
     }
+    var barcode by remember(existingProduct, initialBarcode) {
+        mutableStateOf(existingProduct?.barcode?.ifBlank { initialBarcode } ?: initialBarcode)
+    }
+    var showInlineScanner by remember { mutableStateOf(false) }
     var imageBase64 by remember(existingProduct) { mutableStateOf(existingProduct?.imageBase64.orEmpty()) }
     var isProcessingPhoto by remember { mutableStateOf(false) }
+
+    val inlineCameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            showInlineScanner = true
+        } else {
+            onShowMessage(strings.barcodeCameraPermissionMsg)
+        }
+    }
+
+    if (showInlineScanner) {
+        BarcodeScannerDialog(
+            strings = strings,
+            onBarcodeScanned = { code ->
+                showInlineScanner = false
+                barcode = code
+                onShowMessage(String.format(strings.barcodeScannedMsg, code))
+            },
+            onEnterManually = { showInlineScanner = false },
+            onDismiss = { showInlineScanner = false }
+        )
+    }
 
     val previewBitmap = remember(imageBase64) {
         ProductImageUtils.decodeBase64ToBitmap(imageBase64)
@@ -839,6 +1058,57 @@ private fun ProductEditorDialog(
                             .testTag("product_rate_input")
                     )
 
+                    // Optional Purchase Price (₹) for Profit Tracker
+                    OutlinedTextField(
+                        value = purchasePriceText,
+                        onValueChange = { purchasePriceText = it.filter { ch -> ch.isDigit() || ch == '.' }.take(12) },
+                        label = { Text(strings.purchasePriceLabel) },
+                        placeholder = { Text(strings.purchasePricePlaceholder) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("product_purchase_price_input")
+                    )
+
+                    // Optional Barcode with inline scan button
+                    OutlinedTextField(
+                        value = barcode,
+                        onValueChange = { barcode = it.take(64) },
+                        label = { Text(strings.productBarcodeLabel) },
+                        placeholder = { Text(strings.productBarcodePlaceholder) },
+                        singleLine = true,
+                        trailingIcon = {
+                            IconButton(
+                                onClick = {
+                                    val granted = ContextCompat.checkSelfPermission(
+                                        context,
+                                        Manifest.permission.CAMERA
+                                    ) == PackageManager.PERMISSION_GRANTED
+                                    if (granted) {
+                                        showInlineScanner = true
+                                    } else {
+                                        inlineCameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                                    }
+                                },
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("inline_scan_barcode_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.QrCodeScanner,
+                                    contentDescription = strings.scanBarcodeBtn,
+                                    tint = RoyalBluePrimary
+                                )
+                            }
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("product_barcode_input")
+                    )
+
                     // Default Unit Selector Chips
                     Text(
                         text = strings.productUnitLabel,
@@ -875,7 +1145,7 @@ private fun ProductEditorDialog(
 
                     // Save Button
                     Button(
-                        onClick = { onSave(name, rateText, selectedUnit, imageBase64) },
+                        onClick = { onSave(name, rateText, purchasePriceText, selectedUnit, barcode, imageBase64) },
                         enabled = !isSaving && !isProcessingPhoto,
                         colors = ButtonDefaults.buttonColors(containerColor = EmeraldAction),
                         shape = RoundedCornerShape(14.dp),

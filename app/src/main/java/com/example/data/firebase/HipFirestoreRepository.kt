@@ -7,10 +7,13 @@ import com.example.data.model.AutoReminderChannel
 import com.example.data.model.BillType
 import com.example.data.model.Invoice
 import com.example.data.model.InvoiceItem
+import com.example.data.model.PaymentEntry
+import com.example.data.model.PaymentMethod
 import com.example.data.model.PaymentStatus
 import com.example.data.model.ShopProduct
 import com.example.data.model.UserProfile
 import com.example.data.model.WhatsAppAppPreference
+import com.example.data.model.round2
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.DocumentSnapshot
@@ -322,7 +325,7 @@ class HipFirestoreRepository(private val db: FirebaseFirestore) {
             if (!snap.exists()) {
                 ensureUserProfileExists(AppLanguage.EN).getOrThrow()
             }
-            val safePlanId = if (planId in listOf("hip_pro_monthly", "hip_pro_yearly")) {
+            val safePlanId = if (planId in listOf("hip_starter_monthly", "hip_pro_monthly", "hip_pro_yearly")) {
                 planId
             } else {
                 "hip_pro_monthly"
@@ -385,6 +388,9 @@ class HipFirestoreRepository(private val db: FirebaseFirestore) {
                 "gstAmount" to invoice.gstAmount.coerceIn(0.0, 1_000_000_000.0),
                 "discountAmount" to invoice.discountAmount.coerceIn(0.0, 1_000_000_000.0),
                 "grandTotal" to invoice.grandTotal.coerceIn(0.0, 1_000_000_000.0),
+                "paidAmount" to 0.0,
+                "remainingAmount" to invoice.grandTotal.coerceIn(0.0, 1_000_000_000.0),
+                "paymentHistory" to emptyList<Map<String, Any>>(),
                 "upiUri" to invoice.upiUri.take(500),
                 "dateKey" to invoice.dateKey,
                 "monthKey" to invoice.monthKey,
@@ -427,16 +433,63 @@ class HipFirestoreRepository(private val db: FirebaseFirestore) {
         }
     }
 
-    suspend fun markInvoicePaid(invoiceId: String): Result<Unit> {
+    suspend fun markInvoicePaid(
+        invoiceId: String,
+        grandTotal: Double = 0.0,
+        finalDateKey: String = ""
+    ): Result<Unit> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/invoices/$invoiceId"
         return try {
             val uid = requireUserId()
             require(invoiceId.isNotBlank()) { "Invoice ID cannot be blank" }
             val docRef = db.collection("users").document(uid).collection("invoices").document(invoiceId)
             docPath = docRef.path
+            val updateMap = mutableMapOf<String, Any>(
+                "paymentStatus" to PaymentStatus.PAID.code,
+                "remainingAmount" to 0.0,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            if (grandTotal > 0.0) {
+                updateMap["paidAmount"] = round2(grandTotal.coerceAtMost(1_000_000_000.0))
+            }
+            docRef.update(updateMap).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun recordPartialPayment(
+        invoiceId: String,
+        newPaidAmount: Double,
+        newRemainingAmount: Double,
+        newStatus: PaymentStatus,
+        newUpiUri: String,
+        updatedHistory: List<PaymentEntry>
+    ): Result<Unit> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/invoices/$invoiceId"
+        return try {
+            val uid = requireUserId()
+            require(invoiceId.isNotBlank()) { "Invoice ID cannot be blank" }
+            val docRef = db.collection("users").document(uid).collection("invoices").document(invoiceId)
+            docPath = docRef.path
+            val safeHistory = updatedHistory.takeLast(50).map { entry ->
+                mapOf(
+                    "amount" to round2(entry.amount.coerceIn(0.0, 1_000_000_000.0)),
+                    "method" to PaymentMethod.fromCode(entry.method).code,
+                    "dateKey" to entry.dateKey.trim().take(10)
+                )
+            }
             docRef.update(
                 mapOf(
-                    "paymentStatus" to PaymentStatus.PAID.code,
+                    "paidAmount" to round2(newPaidAmount.coerceIn(0.0, 1_000_000_000.0)),
+                    "remainingAmount" to round2(newRemainingAmount.coerceIn(0.0, 1_000_000_000.0)),
+                    "paymentStatus" to newStatus.code,
+                    "upiUri" to newUpiUri.take(500),
+                    "paymentHistory" to safeHistory,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
@@ -497,7 +550,9 @@ class HipFirestoreRepository(private val db: FirebaseFirestore) {
         productId: String?,
         name: String,
         rate: Double,
+        purchasePrice: Double,
         unit: String,
+        barcode: String,
         imageBase64: String
     ): Result<Unit> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/products"
@@ -506,7 +561,9 @@ class HipFirestoreRepository(private val db: FirebaseFirestore) {
             val safeName = name.trim().take(80)
             require(safeName.isNotEmpty()) { "Product name is required" }
             val safeRate = rate.coerceIn(0.01, 100_000_000.0)
+            val safePurchasePrice = purchasePrice.coerceIn(0.0, 100_000_000.0)
             val safeUnit = unit.trim().ifBlank { "pcs" }.take(20)
+            val safeBarcode = barcode.trim().take(64)
             val safeImage = imageBase64.trim().take(120_000)
 
             val productsCol = db.collection("users").document(uid).collection("products")
@@ -517,7 +574,9 @@ class HipFirestoreRepository(private val db: FirebaseFirestore) {
                     "userId" to uid,
                     "name" to safeName,
                     "rate" to safeRate,
+                    "purchasePrice" to safePurchasePrice,
                     "unit" to safeUnit,
+                    "barcode" to safeBarcode,
                     "imageBase64" to safeImage,
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
@@ -529,7 +588,9 @@ class HipFirestoreRepository(private val db: FirebaseFirestore) {
                 val updatePayload = mapOf(
                     "name" to safeName,
                     "rate" to safeRate,
+                    "purchasePrice" to safePurchasePrice,
                     "unit" to safeUnit,
+                    "barcode" to safeBarcode,
                     "imageBase64" to safeImage,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )

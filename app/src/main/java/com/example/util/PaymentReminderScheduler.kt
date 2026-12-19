@@ -51,7 +51,7 @@ object PaymentReminderScheduler {
         val appContext = context.applicationContext
         val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-        val enabled = profile?.autoReminderEnabled ?: true
+        val enabled = (profile?.autoReminderEnabled ?: true) && (profile?.canUseProFeatures != false)
         val intervalDays = profile?.effectiveReminderDays ?: 7
         val channel = profile?.effectiveAutoReminderChannel ?: AutoReminderChannel.WHATSAPP
         val language = AppLanguage.fromCode(profile?.preferredLanguage)

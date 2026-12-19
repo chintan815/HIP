@@ -141,4 +141,77 @@ object ProductImageUtils {
             null
         }
     }
+
+    /**
+     * Decodes a camera or photo picker URI into a sharp, upright Bitmap scaled so its
+     * longest edge is at most [maxDimPx] (1280px default) for crisp handwritten OCR via
+     * Gemini Vision while keeping payloads compact.
+     */
+    suspend fun decodeBitmapForOcr(
+        context: Context,
+        uri: Uri,
+        maxDimPx: Int = 1280
+    ): Result<Bitmap> = withContext(Dispatchers.IO) {
+        try {
+            val resolver = context.contentResolver
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                try {
+                    val source = ImageDecoder.createSource(resolver, uri)
+                    val bitmap = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                        val w = info.size.width
+                        val h = info.size.height
+                        val longest = maxOf(w, h)
+                        if (longest > maxDimPx && w > 0 && h > 0) {
+                            val scale = maxDimPx.toFloat() / longest.toFloat()
+                            decoder.setTargetSize(
+                                (w * scale).toInt().coerceAtLeast(1),
+                                (h * scale).toInt().coerceAtLeast(1)
+                            )
+                        }
+                    }
+                    if (bitmap.width > 0 && bitmap.height > 0) {
+                        return@withContext Result.success(bitmap)
+                    }
+                } catch (_: Throwable) {
+                    // Fall back to BitmapFactory below
+                }
+            }
+
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            resolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, bounds)
+            } ?: return@withContext Result.failure(IllegalArgumentException("Cannot open selected image"))
+
+            var inSampleSize = 1
+            while ((bounds.outWidth / inSampleSize) > maxDimPx * 2 ||
+                (bounds.outHeight / inSampleSize) > maxDimPx * 2
+            ) {
+                inSampleSize *= 2
+            }
+
+            val opts = BitmapFactory.Options().apply {
+                this.inSampleSize = inSampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val raw = resolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, opts)
+            } ?: return@withContext Result.failure(IllegalArgumentException("Cannot open selected image"))
+
+            val longest = maxOf(raw.width, raw.height)
+            val scaled = if (longest > maxDimPx) {
+                val scale = maxDimPx.toFloat() / longest.toFloat()
+                val targetW = (raw.width * scale).toInt().coerceAtLeast(1)
+                val targetH = (raw.height * scale).toInt().coerceAtLeast(1)
+                val out = Bitmap.createScaledBitmap(raw, targetW, targetH, true)
+                if (out != raw) raw.recycle()
+                out
+            } else {
+                raw
+            }
+            Result.success(scaled)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
 }

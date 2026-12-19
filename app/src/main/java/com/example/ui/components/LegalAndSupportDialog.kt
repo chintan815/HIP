@@ -404,10 +404,15 @@ private fun PricingPolicyContent(
         AppLanguage.HI -> "हर महीने 10 फ़्री बिल, शॉप प्रोडक्ट कैटलॉग, UPI QR कोड, A4 / 80mm PDF, WhatsApp शेयरिंग और क्लाउड बैकअप।"
         AppLanguage.EN -> "10 free bills every month, shop product catalog with auto-rate fill, dynamic UPI QR codes, A4 / 80mm PDFs, WhatsApp sharing, and cloud backup."
     }
+    val starterSubtitle = when (activeLanguage) {
+        AppLanguage.GU -> strings.planStarterDesc
+        AppLanguage.HI -> strings.planStarterDesc
+        AppLanguage.EN -> strings.planStarterDesc
+    }
     val proSubtitle = when (activeLanguage) {
-        AppLanguage.GU -> "અમર્યાદિત માસિક વૉઇસ અને GST બિલ, ઓટો-રિમાઇન્ડર, A4 અને થર્મલ PDF, તેમજ પ્રાથમિકતા સપોર્ટ."
-        AppLanguage.HI -> "असीमित मासिक वॉइस व GST बिल, ऑटो-रिमाइंडर, A4 व थर्मल PDF, और प्राथमिकता सपोर्ट।"
-        AppLanguage.EN -> "Unlimited monthly voice & GST invoices, automatic payment reminders, dual A4 & 80mm PDFs, and priority support."
+        AppLanguage.GU -> strings.planProMonthlyDesc
+        AppLanguage.HI -> strings.planProMonthlyDesc
+        AppLanguage.EN -> strings.planProMonthlyDesc
     }
 
     Surface(
@@ -421,7 +426,7 @@ private fun PricingPolicyContent(
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Text(
-                text = "Free Plan — ₹0",
+                text = "${strings.planFreeTitle} — ${strings.planFreePrice}",
                 style = MaterialTheme.typography.titleSmall,
                 color = RoyalBluePrimary,
                 fontWeight = FontWeight.Bold
@@ -430,6 +435,30 @@ private fun PricingPolicyContent(
                 text = freeSubtitle,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = RoyalBlueContainer.copy(alpha = 0.45f),
+        border = BorderStroke(1.dp, RoyalBluePrimary.copy(alpha = 0.35f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text = "${strings.planStarterTitle} — ${strings.planStarterPrice}",
+                style = MaterialTheme.typography.titleSmall,
+                color = RoyalBluePrimary,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                text = starterSubtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface
             )
         }
     }
@@ -665,8 +694,8 @@ private fun termsSections(lang: AppLanguage): List<PolicySection> = when (lang) 
             "HIP (Hisab In Pocket) દુકાનદારો અને વેપારીઓ માટે બિલ, એસ્ટિમેટ, PDF અને UPI QR બનાવવાની ડિજિટલ સુવિધા આપે છે. એપનો ઉપયોગ કરીને તમે આ નિયમો સ્વીકારો છો."
         ),
         PolicySection(
-            "2. ફ્રી અને HIP Pro પ્લાન",
-            "ફ્રી પ્લાનમાં દર મહિને 10 બિલ મળે છે. અમર્યાદિત બિલ માટે તમે Razorpay દ્વારા HIP Pro માસિક (₹99) અથવા વાર્ષિક (₹999) પ્લાન લઈ શકો છો."
+            "2. ફ્રી અને પેઇડ પ્લાન",
+            "ફ્રી પ્લાનમાં દર મહિને 10 બિલ મળે છે. અમર્યાદિત બિલ માટે તમે Razorpay દ્વારા Starter (₹49/મહિનો), Pro માસિક (₹99/મહિનો) અથવા Pro વાર્ષિક (₹999/વર્ષ) પ્લાન લઈ શકો છો."
         ),
         PolicySection(
             "3. GST અને બિલની ચોકસાઈ",
@@ -683,8 +712,8 @@ private fun termsSections(lang: AppLanguage): List<PolicySection> = when (lang) 
             "HIP (Hisab In Pocket) दुकानदारों और व्यापारियों को बिल, एस्टिमेट, PDF और UPI QR बनाने की डिजिटल सुविधा देता है। ऐप का उपयोग करके आप इन नियमों से सहमत होते हैं।"
         ),
         PolicySection(
-            "2. फ़्री और HIP Pro प्लान",
-            "फ़्री प्लान में हर महीने 10 बिल मिलते हैं। असीमित बिलों के लिए आप Razorpay द्वारा HIP Pro मासिक (₹99) या वार्षिक (₹999) प्लान ले सकते हैं।"
+            "2. फ़्री और पेड प्लान",
+            "फ़्री प्लान में हर महीने 10 बिल मिलते हैं। असीमित बिलों के लिए आप Razorpay द्वारा Starter (₹49/माह), Pro मासिक (₹99/माह) या Pro वार्षिक (₹999/वर्ष) प्लान ले सकते हैं।"
         ),
         PolicySection(
             "3. GST व बिल की सटीकता",
@@ -701,8 +730,8 @@ private fun termsSections(lang: AppLanguage): List<PolicySection> = when (lang) 
             "HIP (Hisab In Pocket) provides digital billing, estimate/GST invoice generation, PDF export, and dynamic UPI QR tools for shopkeepers and merchants. By using the app, you agree to these terms."
         ),
         PolicySection(
-            "2. Free & HIP Pro Subscriptions",
-            "Free accounts include up to 10 bills per month. Merchants can upgrade to HIP Pro Monthly (₹99/month) or Yearly (₹999/year) via Razorpay for unlimited monthly invoices."
+            "2. Free & Paid Subscriptions",
+            "Free accounts include up to 10 bills per month. Merchants can upgrade via Razorpay to Starter (₹49/month), Pro Monthly (₹99/month), or Pro Yearly (₹999/year)."
         ),
         PolicySection(
             "3. Merchant Responsibility",

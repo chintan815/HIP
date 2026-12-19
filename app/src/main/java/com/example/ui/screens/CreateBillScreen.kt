@@ -3,12 +3,19 @@ package com.example.ui.screens
 import android.Manifest
 import android.app.Activity
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.net.Uri
 import android.speech.RecognizerIntent
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.core.content.FileProvider
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.io.File
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
@@ -43,8 +50,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.AutoFixHigh
+import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Inventory2
@@ -52,6 +61,7 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Phone
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stop
@@ -139,16 +149,19 @@ fun CreateBillScreen(
     draftResetVersion: Int,
     orderInputText: String,
     aiParseState: AiParseState,
+    isOcrParsing: Boolean = false,
     autoCorrectEnabled: Boolean,
     isSavingBill: Boolean,
     monthlyBillCount: Int,
     catalogProducts: List<ShopProduct>,
     onOpenProfileSetup: () -> Unit,
     onOpenProModal: () -> Unit,
+    onOpenProUpgradeForFeature: (String) -> Unit = { onOpenProModal() },
     onToggleAutoCorrect: () -> Unit,
     onOrderInputChanged: (String) -> Unit,
     onParseWithAi: (String) -> Unit,
     onParseAudioWithAi: (ByteArray) -> Unit,
+    onParseImageWithAi: (Bitmap) -> Unit = {},
     onCustomerNameChanged: (String) -> Unit,
     onCustomerPhoneChanged: (String) -> Unit,
     onBillTypeChanged: (BillType) -> Unit,
@@ -162,14 +175,98 @@ fun CreateBillScreen(
     onGenerateBill: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val scrollState = rememberScrollState()
     var isRecording by remember { mutableStateOf(false) }
     var voiceError by remember { mutableStateOf<String?>(null) }
     var micLevel by remember { mutableFloatStateOf(0f) }
     var recordingSeconds by remember { mutableIntStateOf(0) }
     var showCatalogPicker by remember { mutableStateOf(false) }
+    var showScanParcheeDialog by remember { mutableStateOf(false) }
+    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
     val hasExistingItems = remember(draft.items) {
         draft.items.any { it.name.isNotBlank() || it.amount > 0.0 }
+    }
+
+    fun handleOcrImageUri(uri: Uri) {
+        scope.launch {
+            voiceError = null
+            val res = ProductImageUtils.decodeBitmapForOcr(context, uri, maxDimPx = 1280)
+            res.onSuccess { bitmap ->
+                onParseImageWithAi(bitmap)
+            }.onFailure {
+                voiceError = strings.ocrFailedMsg
+            }
+        }
+    }
+
+    val parcheeGalleryLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            handleOcrImageUri(uri)
+        }
+    }
+
+    val parcheeCameraLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { success ->
+        val uri = pendingCameraUri
+        pendingCameraUri = null
+        if (success && uri != null) {
+            handleOcrImageUri(uri)
+        }
+    }
+
+    fun launchParcheeCamera() {
+        runCatching {
+            val parcheeDir = File(context.cacheDir, "parchee").apply { mkdirs() }
+            val photoFile = File(parcheeDir, "parchee_${System.currentTimeMillis()}.jpg")
+            val uri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                photoFile
+            )
+            pendingCameraUri = uri
+            parcheeCameraLauncher.launch(uri)
+        }.onFailure {
+            voiceError = strings.ocrFailedMsg
+        }
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            launchParcheeCamera()
+        } else {
+            voiceError = strings.cameraPermissionDeniedMsg
+        }
+    }
+
+    if (showScanParcheeDialog) {
+        ScanParcheeDialog(
+            strings = strings,
+            onTakePhoto = {
+                showScanParcheeDialog = false
+                val hasCam = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.CAMERA
+                ) == PackageManager.PERMISSION_GRANTED
+                if (hasCam) {
+                    launchParcheeCamera()
+                } else {
+                    cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                }
+            },
+            onUploadPhoto = {
+                showScanParcheeDialog = false
+                parcheeGalleryLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+            },
+            onDismiss = { showScanParcheeDialog = false }
+        )
     }
 
     if (showCatalogPicker && catalogProducts.isNotEmpty()) {
@@ -362,12 +459,23 @@ fun CreateBillScreen(
                 recordingSeconds = recordingSeconds,
                 micLevel = micLevel,
                 aiParseState = aiParseState,
+                isOcrParsing = isOcrParsing,
+                canUseProFeatures = profile?.canUseProFeatures != false,
                 voiceError = voiceError,
                 orderInputText = orderInputText,
                 onMicClick = ::toggleMicrophone,
                 onToggleAutoCorrect = onToggleAutoCorrect,
                 onOrderInputChanged = onOrderInputChanged,
                 onParseClick = { onParseWithAi(orderInputText) },
+                onScanParcheeClick = {
+                    if (profile?.canUseProFeatures == false) {
+                        onOpenProUpgradeForFeature(
+                            String.format(strings.proFeatureLockedUpgrade, strings.scanParcheeBtn)
+                        )
+                    } else if (aiParseState !is AiParseState.Parsing && !isOcrParsing) {
+                        showScanParcheeDialog = true
+                    }
+                },
                 onTrySampleClick = {
                     voiceError = null
                     onOrderInputChanged(strings.sampleVoiceOrder)
@@ -407,15 +515,17 @@ fun CreateBillScreen(
                         }
                     }
 
-                    // Bill Type Toggle: Estimate / Kaccha Bill vs Tax Invoice (GST - only if GSTIN is saved in Profile)
+                    // Bill Type Toggle: Estimate / Kaccha Bill vs Tax Invoice (GST - requires GSTIN & Pro/Free-trial)
                     val hasGstNumber = profile?.hasGstNumber == true
+                    val canUsePro = profile?.canUseProFeatures != false
+                    val canUseGst = hasGstNumber && canUsePro
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         BillTypeChip(
                             label = strings.estimateKaccha,
-                            selected = !hasGstNumber || draft.billType == BillType.ESTIMATE,
+                            selected = !canUseGst || draft.billType == BillType.ESTIMATE,
                             locked = false,
                             onClick = { onBillTypeChanged(BillType.ESTIMATE) },
                             modifier = Modifier
@@ -424,9 +534,17 @@ fun CreateBillScreen(
                         )
                         BillTypeChip(
                             label = strings.taxInvoiceGst,
-                            selected = hasGstNumber && draft.billType == BillType.TAX_INVOICE,
-                            locked = !hasGstNumber,
-                            onClick = { onBillTypeChanged(BillType.TAX_INVOICE) },
+                            selected = canUseGst && draft.billType == BillType.TAX_INVOICE,
+                            locked = !canUseGst,
+                            onClick = {
+                                if (!canUsePro) {
+                                    onOpenProUpgradeForFeature(
+                                        String.format(strings.proFeatureLockedUpgrade, strings.taxInvoiceGst)
+                                    )
+                                } else {
+                                    onBillTypeChanged(BillType.TAX_INVOICE)
+                                }
+                            },
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("bill_type_tax")
@@ -928,12 +1046,15 @@ private fun VoiceHeroCard(
     recordingSeconds: Int,
     micLevel: Float,
     aiParseState: AiParseState,
+    isOcrParsing: Boolean,
+    canUseProFeatures: Boolean,
     voiceError: String?,
     orderInputText: String,
     onMicClick: () -> Unit,
     onToggleAutoCorrect: () -> Unit,
     onOrderInputChanged: (String) -> Unit,
     onParseClick: () -> Unit,
+    onScanParcheeClick: () -> Unit,
     onTrySampleClick: () -> Unit
 ) {
     val infiniteTransition = rememberInfiniteTransition(label = "micPulse")
@@ -1025,6 +1146,7 @@ private fun VoiceHeroCard(
 
             Text(
                 text = when {
+                    isOcrParsing -> strings.aiScanningParcheeMsg
                     aiParseState is AiParseState.Parsing -> strings.aiParsingMessage
                     isListening -> "${strings.listeningNow} ($formattedTimer)"
                     else -> strings.tapToSpeak
@@ -1077,7 +1199,7 @@ private fun VoiceHeroCard(
                 modifier = Modifier.testTag("voice_autocorrect_toggle")
             )
 
-            AnimatedVisibility(visible = aiParseState is AiParseState.Parsing) {
+            AnimatedVisibility(visible = aiParseState is AiParseState.Parsing || isOcrParsing) {
                 Row(
                     modifier = Modifier
                         .padding(top = 12.dp)
@@ -1093,7 +1215,7 @@ private fun VoiceHeroCard(
                     )
                     Spacer(Modifier.width(10.dp))
                     Text(
-                        text = strings.aiParsingMessage,
+                        text = if (isOcrParsing) strings.aiScanningParcheeMsg else strings.aiParsingMessage,
                         style = MaterialTheme.typography.labelLarge,
                         color = RoyalBluePrimary
                     )
@@ -1180,27 +1302,144 @@ private fun VoiceHeroCard(
 
             Spacer(Modifier.height(10.dp))
 
-            Button(
-                onClick = onParseClick,
-                enabled = orderInputText.isNotBlank() && aiParseState !is AiParseState.Parsing,
-                colors = ButtonDefaults.buttonColors(containerColor = RoyalBluePrimary),
-                shape = RoundedCornerShape(14.dp),
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = onParseClick,
+                    enabled = orderInputText.isNotBlank() && aiParseState !is AiParseState.Parsing && !isOcrParsing,
+                    colors = ButtonDefaults.buttonColors(containerColor = RoyalBluePrimary),
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("parse_order_ai_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.AutoAwesome,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = strings.parseOrderBtn,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onScanParcheeClick,
+                    enabled = aiParseState !is AiParseState.Parsing && !isOcrParsing,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.2.dp, if (canUseProFeatures) EmeraldAction else AmberPro),
+                    contentPadding = PaddingValues(horizontal = 12.dp),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("scan_parchee_button")
+                ) {
+                    Icon(
+                        imageVector = if (canUseProFeatures) Icons.Filled.CameraAlt else Icons.Filled.Lock,
+                        contentDescription = strings.scanParcheeBtn,
+                        tint = if (canUseProFeatures) EmeraldAction else AmberPro,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = strings.scanParcheeBtn,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = if (canUseProFeatures) EmeraldAction else OnAmberProContainer,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ScanParcheeDialog(
+    strings: HipStrings,
+    onTakePhoto: () -> Unit,
+    onUploadPhoto: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Card(
+            shape = RoundedCornerShape(22.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            elevation = CardDefaults.cardElevation(defaultElevation = 8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .testTag("scan_parchee_dialog")
+        ) {
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(48.dp)
-                    .testTag("parse_order_ai_button")
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Filled.AutoAwesome,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(Modifier.width(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = strings.scanParcheeTitle,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = RoyalBluePrimary,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Filled.Close, contentDescription = strings.closeBtn)
+                    }
+                }
                 Text(
-                    text = strings.parseOrderBtn,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold
+                    text = strings.scanParcheeSubtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                Button(
+                    onClick = onTakePhoto,
+                    colors = ButtonDefaults.buttonColors(containerColor = RoyalBluePrimary),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .testTag("scan_parchee_camera_button")
+                ) {
+                    Icon(Icons.Filled.CameraAlt, contentDescription = null, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(strings.scanTakePhotoBtn, fontWeight = FontWeight.Bold)
+                }
+                OutlinedButton(
+                    onClick = onUploadPhoto,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.2.dp, EmeraldAction),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .testTag("scan_parchee_gallery_button")
+                ) {
+                    Icon(
+                        Icons.Filled.PhotoLibrary,
+                        contentDescription = null,
+                        tint = EmeraldAction,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(strings.scanUploadPhotoBtn, color = EmeraldAction, fontWeight = FontWeight.Bold)
+                }
             }
         }
     }

@@ -1,5 +1,6 @@
 package com.example.data.ai
 
+import android.graphics.Bitmap
 import android.util.Log
 import com.example.data.model.AppLanguage
 import com.example.data.model.DraftLineItem
@@ -201,6 +202,56 @@ class InvoiceAiParser {
         executeAndParse(prompt, fallbackTranscript = "")
     }
 
+    /**
+     * Extracts customer details, line items, quantities, units, and rates from a photo of a
+     * handwritten slip (parchee) or a WhatsApp order screenshot using Gemini Vision OCR.
+     * Uses `gemini-4-hydrogen` (`ThinkingLevel.LOW`) first for high handwriting accuracy,
+     * falling back to `gemini-3.5-flash-lite` on transient errors/timeouts.
+     */
+    suspend fun parseOrderImage(
+        bitmap: Bitmap,
+        activeLanguage: AppLanguage,
+        autoCorrectEnabled: Boolean = true,
+        catalogProducts: List<ShopProduct> = emptyList()
+    ): ParsedBillResult = withContext(Dispatchers.IO) {
+        val ac = if (autoCorrectEnabled) "AC:ON" else "AC:OFF"
+        val catalogHint = buildCompactCatalogHint(catalogProducts)
+        val prompt = content {
+            image(bitmap)
+            text(
+                "Lang:${activeLanguage.nativeLabel}|$ac$catalogHint\n" +
+                    "OCR this handwritten parchee or order screenshot into strict bill JSON. " +
+                    "Read every row carefully (item name, quantity, unit, rate). If a row lists total amount instead of unit rate, compute rate = total/qty. " +
+                    "If rate is missing, match Catalog item rate; else rate=0. Match script (Gujarati/Hindi/English)."
+            )
+        }
+        val jsonString = runOcrWithFallback { model ->
+            val buffer = StringBuilder()
+            model.generateContentStream(prompt).collect { chunk ->
+                buffer.append(chunk.text.orEmpty())
+            }
+            buffer.toString()
+        }
+        parseJsonResponse(jsonString, fallbackTranscript = "")
+    }
+
+    private suspend fun <T> runOcrWithFallback(
+        block: suspend (GenerativeModel) -> T
+    ): T {
+        try {
+            return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallbackModel) }
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            Log.w(TAG, "OCR primary model (gemini-4-hydrogen) timed out; falling back to flash-lite", e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!isTransientAiFailure(e)) throw e
+            Log.w(TAG, "OCR primary model hit transient error; falling back to flash-lite", e)
+        }
+        return withTimeout(20_000L) { block(primaryModel) }
+    }
+
     private suspend fun executeAndParse(prompt: Content, fallbackTranscript: String): ParsedBillResult {
         val jsonString = runWithFallback { model ->
             val buffer = StringBuilder()
@@ -209,6 +260,10 @@ class InvoiceAiParser {
             }
             buffer.toString()
         }
+        return parseJsonResponse(jsonString, fallbackTranscript)
+    }
+
+    private fun parseJsonResponse(jsonString: String, fallbackTranscript: String): ParsedBillResult {
 
         if (jsonString.isBlank()) {
             throw IllegalStateException("AI returned an empty response. Please try speaking or typing again.")

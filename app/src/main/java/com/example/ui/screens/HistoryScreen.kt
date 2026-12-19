@@ -21,12 +21,14 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Sms
+import androidx.compose.material.icons.filled.TrendingUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -77,7 +79,10 @@ import com.example.ui.theme.OnEmeraldContainer
 import com.example.ui.theme.OnErrorContainerLight
 import com.example.ui.theme.RoyalBlueContainer
 import com.example.ui.theme.RoyalBluePrimary
+import com.example.ui.components.CustomerKhataCard
+import com.example.ui.components.MonthlyReportDialog
 import com.example.ui.viewmodel.CloudDataState
+import com.example.ui.viewmodel.CustomerKhataEntry
 import com.example.ui.viewmodel.SalesSummary
 import com.example.util.IndianCurrencyFormatter
 import com.example.util.InvoiceShareUtils
@@ -88,6 +93,7 @@ fun HistoryScreen(
     profile: UserProfile?,
     invoicesState: CloudDataState<List<Invoice>>,
     filteredInvoices: List<Invoice>,
+    customerKhata: List<CustomerKhataEntry>,
     salesSummary: SalesSummary,
     searchQuery: String,
     onSearchQueryChanged: (String) -> Unit,
@@ -95,16 +101,33 @@ fun HistoryScreen(
     onDeleteInvoice: (String) -> Unit,
     onReminderSent: (Invoice) -> Unit,
     onOpenAutoReminderQueue: () -> Unit,
+    onOpenProUpgradeForReport: () -> Unit,
+    onOpenProUpgradeForFeature: (String) -> Unit = { onOpenProUpgradeForReport() },
     onShowMessage: (String) -> Unit
 ) {
     val context = LocalContext.current
     var pendingDeleteId by remember { mutableStateOf<String?>(null) }
     var showDueOnly by remember { mutableStateOf(false) }
+    var showCustomerWise by remember { mutableStateOf(false) }
+    var showMonthlyReportDialog by remember { mutableStateOf(false) }
+    val allInvoices = (invoicesState as? CloudDataState.Success)?.data.orEmpty()
+    val hasProAccess = profile?.canUseProFeatures != false
+    val effectiveShowCustomerWise = hasProAccess && showCustomerWise
     val reminderIntervalDays = profile?.effectiveReminderDays ?: 7
     val dueInvoices = remember(filteredInvoices, reminderIntervalDays) {
         filteredInvoices.filter { InvoiceShareUtils.isReminderDue(it, reminderIntervalDays) }
     }
     val displayedInvoices = if (showDueOnly) dueInvoices else filteredInvoices
+
+    if (showMonthlyReportDialog) {
+        MonthlyReportDialog(
+            allInvoices = allInvoices,
+            profile = profile,
+            strings = strings,
+            onDismiss = { showMonthlyReportDialog = false },
+            onMessage = onShowMessage
+        )
+    }
 
     if (pendingDeleteId != null) {
         AlertDialog(
@@ -141,11 +164,11 @@ fun HistoryScreen(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Sales Counter KPI Row
+            // Sales Counter KPI Row (Today + This Month)
             item(key = "kpi_row") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     SalesKpiCard(
                         title = strings.todaySalesLabel,
@@ -165,6 +188,212 @@ fun HistoryScreen(
                             .weight(1f)
                             .testTag("month_sales_card")
                     )
+                }
+            }
+
+            // 3rd KPI Card: Total Pending Udhaar + Optional Estimated Profit
+            item(key = "udhaar_profit_row") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    SalesKpiCard(
+                        title = strings.totalPendingUdhaarLabel,
+                        amount = IndianCurrencyFormatter.formatInr(salesSummary.totalPendingUdhaar),
+                        subtitle = String.format(strings.unpaidBillsCountLabel, salesSummary.pendingBillCount),
+                        bgColor = AmberPro,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("total_pending_udhaar_card")
+                    )
+                    if (salesSummary.hasProfitData) {
+                        Card(
+                            shape = RoundedCornerShape(18.dp),
+                            colors = CardDefaults.cardColors(
+                                containerColor = if (hasProAccess) EmeraldContainer else AmberProContainer.copy(alpha = 0.7f)
+                            ),
+                            border = BorderStroke(
+                                1.dp,
+                                if (hasProAccess) EmeraldAction.copy(alpha = 0.45f) else AmberPro.copy(alpha = 0.45f)
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .let { mod ->
+                                    if (!hasProAccess) {
+                                        mod.clickable {
+                                            onOpenProUpgradeForFeature(
+                                                String.format(strings.proFeatureLockedUpgrade, strings.estimatedProfitLabel)
+                                            )
+                                        }
+                                    } else mod
+                                }
+                                .testTag("estimated_profit_card")
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (hasProAccess) Icons.Filled.TrendingUp else Icons.Filled.Lock,
+                                        contentDescription = null,
+                                        tint = if (hasProAccess) OnEmeraldContainer else OnAmberProContainer,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = strings.estimatedProfitLabel,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (hasProAccess) OnEmeraldContainer else OnAmberProContainer,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Text(
+                                    text = if (hasProAccess) {
+                                        IndianCurrencyFormatter.formatInr(salesSummary.estimatedProfit)
+                                    } else {
+                                        strings.proOnlyBadge
+                                    },
+                                    style = AmountMediumStyle.copy(fontSize = 20.sp),
+                                    color = if (hasProAccess) OnEmeraldContainer else OnAmberProContainer,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = if (hasProAccess) strings.monthSalesLabel else strings.proBadge,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = (if (hasProAccess) OnEmeraldContainer else OnAmberProContainer).copy(alpha = 0.8f)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Monthly CA / GST Report Action + Bill Wise / Customer Wise Khata Toggle
+            item(key = "khata_toggle_and_report") {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            if (hasProAccess) {
+                                showMonthlyReportDialog = true
+                            } else {
+                                onOpenProUpgradeForReport()
+                            }
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, if (hasProAccess) RoyalBluePrimary else AmberPro),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("monthly_report_button")
+                    ) {
+                        Icon(
+                            imageVector = if (hasProAccess) Icons.Filled.Description else Icons.Filled.Lock,
+                            contentDescription = null,
+                            tint = if (hasProAccess) RoyalBluePrimary else AmberPro,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = strings.monthlyReportBtn,
+                            color = if (hasProAccess) RoyalBluePrimary else OnAmberProContainer,
+                            fontWeight = FontWeight.Bold
+                        )
+                        if (!hasProAccess) {
+                            Spacer(Modifier.width(8.dp))
+                            Surface(
+                                color = AmberProContainer,
+                                shape = RoundedCornerShape(6.dp)
+                            ) {
+                                Text(
+                                    text = strings.proOnlyBadge,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = OnAmberProContainer,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    // Top Segmented Switch: Bill Wise | Customer Wise
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            listOf(
+                                false to strings.historyToggleBillWise,
+                                true to strings.historyToggleCustomerWise
+                            ).forEach { (isCust, label) ->
+                                val locked = isCust && !hasProAccess
+                                val selected = effectiveShowCustomerWise == isCust
+                                Surface(
+                                    color = when {
+                                        selected -> RoyalBluePrimary
+                                        else -> Color.Transparent
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable {
+                                            if (locked) {
+                                                onOpenProUpgradeForFeature(
+                                                    String.format(strings.proFeatureLockedUpgrade, strings.historyToggleCustomerWise)
+                                                )
+                                            } else {
+                                                showCustomerWise = isCust
+                                            }
+                                        }
+                                        .testTag(if (isCust) "toggle_customer_wise" else "toggle_bill_wise")
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(40.dp),
+                                        horizontalArrangement = Arrangement.Center,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        if (locked) {
+                                            Icon(
+                                                imageVector = Icons.Filled.Lock,
+                                                contentDescription = null,
+                                                tint = OnAmberProContainer,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                            Spacer(Modifier.width(4.dp))
+                                        }
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = when {
+                                                selected -> Color.White
+                                                locked -> OnAmberProContainer
+                                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -236,17 +465,36 @@ fun HistoryScreen(
                             ) {
                                 if (dueInvoices.isNotEmpty()) {
                                     Button(
-                                        onClick = onOpenAutoReminderQueue,
-                                        colors = ButtonDefaults.buttonColors(containerColor = RoyalBluePrimary),
+                                        onClick = {
+                                            if (hasProAccess) {
+                                                onOpenAutoReminderQueue()
+                                            } else {
+                                                onOpenProUpgradeForFeature(
+                                                    String.format(strings.proFeatureLockedUpgrade, strings.autoReminderToggleTitle)
+                                                )
+                                            }
+                                        },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = if (hasProAccess) RoyalBluePrimary else AmberPro
+                                        ),
                                         shape = RoundedCornerShape(10.dp),
                                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                                         modifier = Modifier
                                             .weight(1f)
-                                            .height(38.dp)
+                                            .height(40.dp)
                                             .testTag("open_auto_reminder_queue_button")
                                     ) {
+                                        if (!hasProAccess) {
+                                            Icon(
+                                                imageVector = Icons.Filled.Lock,
+                                                contentDescription = null,
+                                                tint = Color.White,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                            Spacer(Modifier.width(4.dp))
+                                        }
                                         Text(
-                                            text = strings.openAutoQueueBtn,
+                                            text = if (hasProAccess) strings.openAutoQueueBtn else "${strings.openAutoQueueBtn} • ${strings.proOnlyBadge}",
                                             style = MaterialTheme.typography.labelMedium,
                                             color = Color.White,
                                             fontWeight = FontWeight.Bold,
@@ -304,7 +552,8 @@ fun HistoryScreen(
                 }
 
                 is CloudDataState.Success -> {
-                    if (displayedInvoices.isEmpty()) {
+                    val emptyList = if (effectiveShowCustomerWise) customerKhata.isEmpty() else displayedInvoices.isEmpty()
+                    if (emptyList) {
                         item(key = "empty") {
                             Card(
                                 shape = RoundedCornerShape(20.dp),
@@ -347,6 +596,36 @@ fun HistoryScreen(
                                     )
                                 }
                             }
+                        }
+                    } else if (effectiveShowCustomerWise) {
+                        items(customerKhata, key = { it.key }) { entry ->
+                            CustomerKhataCard(
+                                entry = entry,
+                                strings = strings,
+                                onSendWhatsAppStatement = {
+                                    InvoiceShareUtils.sendCustomerStatementViaWhatsApp(
+                                        context = context,
+                                        customerName = entry.customerName,
+                                        customerPhone = entry.customerPhone,
+                                        invoices = entry.invoices,
+                                        profile = profile,
+                                        strings = strings
+                                    )
+                                },
+                                onSendSmsStatement = {
+                                    val opened = InvoiceShareUtils.sendCustomerStatementViaSms(
+                                        context = context,
+                                        customerName = entry.customerName,
+                                        customerPhone = entry.customerPhone,
+                                        invoices = entry.invoices,
+                                        profile = profile,
+                                        strings = strings
+                                    )
+                                    if (!opened) {
+                                        onShowMessage(strings.smsAppMissingMsg)
+                                    }
+                                }
+                            )
                         }
                     } else {
                         items(displayedInvoices, key = { it.id.ifBlank { it.billNumber } }) { invoice ->
@@ -483,11 +762,21 @@ private fun InvoiceHistoryCard(
                     )
                 }
                 Spacer(Modifier.width(8.dp))
-                Text(
-                    text = IndianCurrencyFormatter.formatInr(invoice.grandTotal),
-                    style = AmountMediumStyle,
-                    color = RoyalBluePrimary
-                )
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(
+                        text = IndianCurrencyFormatter.formatInr(invoice.grandTotal),
+                        style = AmountMediumStyle,
+                        color = RoyalBluePrimary
+                    )
+                    if (invoice.hasPartialPayment) {
+                        Text(
+                            text = "${strings.remainingBalanceLabel}: ${IndianCurrencyFormatter.formatInr(invoice.effectiveRemainingAmount)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AmberPro,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
             }
 
             Row(
@@ -518,7 +807,11 @@ private fun InvoiceHistoryCard(
                                 )
                             }
                             Text(
-                                text = if (isPaid) strings.statusPaid else strings.statusPending,
+                                text = when {
+                                    isPaid -> strings.statusPaid
+                                    invoice.hasPartialPayment -> strings.statusPartial
+                                    else -> strings.statusPending
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (isPaid) OnEmeraldContainer else OnAmberProContainer,
                                 fontWeight = FontWeight.Bold

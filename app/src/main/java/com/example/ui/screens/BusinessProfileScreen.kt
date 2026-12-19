@@ -114,6 +114,7 @@ fun BusinessProfileScreen(
     onOpenProductsPage: () -> Unit,
     onShowMessage: (String) -> Unit,
     onOpenProModal: () -> Unit,
+    onOpenProUpgradeForFeature: (String) -> Unit = { onOpenProModal() },
     onSignOut: () -> Unit
 ) {
     val context = LocalContext.current
@@ -189,17 +190,29 @@ fun BusinessProfileScreen(
                 .padding(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Pro Status Card
+            // Plan Status Card (Free vs Basic Active vs PRO Active)
             val proEnabled = profile?.proEnabled == true
+            val isStarterPlan = profile?.isStarterPlan == true
+            val canUsePro = profile?.canUseProFeatures != false
+            val statusBg = when {
+                isStarterPlan -> RoyalBlueContainer
+                proEnabled -> EmeraldContainer
+                else -> AmberProContainer
+            }
+            val statusBorder = when {
+                isStarterPlan -> RoyalBluePrimary.copy(alpha = 0.4f)
+                proEnabled -> EmeraldAction.copy(alpha = 0.4f)
+                else -> AmberPro.copy(alpha = 0.4f)
+            }
+            val statusFg = when {
+                isStarterPlan -> RoyalBluePrimary
+                proEnabled -> OnEmeraldContainer
+                else -> OnAmberProContainer
+            }
             Card(
                 shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = if (proEnabled) EmeraldContainer else AmberProContainer
-                ),
-                border = BorderStroke(
-                    1.dp,
-                    if (proEnabled) EmeraldAction.copy(alpha = 0.4f) else AmberPro.copy(alpha = 0.4f)
-                ),
+                colors = CardDefaults.cardColors(containerColor = statusBg),
+                border = BorderStroke(1.dp, statusBorder),
                 modifier = Modifier
                     .fillMaxWidth()
                     .clickable(onClick = onOpenProModal)
@@ -214,28 +227,32 @@ fun BusinessProfileScreen(
                     Icon(
                         imageVector = Icons.Filled.WorkspacePremium,
                         contentDescription = strings.proBadge,
-                        tint = if (proEnabled) OnEmeraldContainer else OnAmberProContainer,
+                        tint = statusFg,
                         modifier = Modifier.size(30.dp)
                     )
                     Spacer(Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (proEnabled) strings.proActiveBadge else strings.proModalTitle,
+                            text = when {
+                                isStarterPlan -> strings.starterActiveBadge
+                                proEnabled -> strings.proActiveBadge
+                                else -> strings.proModalTitle
+                            },
                             style = MaterialTheme.typography.titleMedium,
-                            color = if (proEnabled) OnEmeraldContainer else OnAmberProContainer,
+                            color = statusFg,
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = if (proEnabled) {
-                                strings.proFeature1
-                            } else {
-                                String.format(
+                            text = when {
+                                isStarterPlan -> strings.planStarterDesc
+                                proEnabled -> strings.proFeature1
+                                else -> String.format(
                                     strings.freeQuotaBanner,
                                     monthlyBillCount.coerceAtMost(HipFreemiumConfig.FREE_MONTHLY_INVOICE_LIMIT)
                                 )
                             },
                             style = MaterialTheme.typography.bodySmall,
-                            color = if (proEnabled) OnEmeraldContainer else OnAmberProContainer
+                            color = statusFg
                         )
                     }
                 }
@@ -587,15 +604,25 @@ fun BusinessProfileScreen(
                         }
                     }
 
-                    // Auto-Reminder ON/OFF Toggle
+                    // Auto-Reminder ON/OFF Toggle (Locked under Pro for Starter ₹49 users; unlocked for Free 10-bill trial & Pro)
                     Surface(
                         shape = RoundedCornerShape(14.dp),
-                        color = if (autoReminderEnabled) EmeraldContainer.copy(alpha = 0.55f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                        color = if (canUsePro && autoReminderEnabled) EmeraldContainer.copy(alpha = 0.55f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
                         border = BorderStroke(
                             1.dp,
-                            if (autoReminderEnabled) EmeraldAction.copy(alpha = 0.4f) else BorderHairline
+                            if (canUsePro && autoReminderEnabled) EmeraldAction.copy(alpha = 0.4f) else BorderHairline
                         ),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .let { mod ->
+                                if (!canUsePro) {
+                                    mod.clickable {
+                                        onOpenProUpgradeForFeature(
+                                            String.format(strings.proFeatureLockedUpgrade, strings.autoReminderToggleTitle)
+                                        )
+                                    }
+                                } else mod
+                            }
                     ) {
                         Row(
                             modifier = Modifier
@@ -605,12 +632,31 @@ fun BusinessProfileScreen(
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = strings.autoReminderToggleTitle,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = if (autoReminderEnabled) OnEmeraldContainer else MaterialTheme.colorScheme.onSurface,
-                                    fontWeight = FontWeight.Bold
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = strings.autoReminderToggleTitle,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = if (canUsePro && autoReminderEnabled) OnEmeraldContainer else MaterialTheme.colorScheme.onSurface,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    if (!canUsePro) {
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = AmberProContainer
+                                        ) {
+                                            Text(
+                                                text = strings.proOnlyBadge,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = OnAmberProContainer,
+                                                fontWeight = FontWeight.ExtraBold,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                }
                                 Text(
                                     text = strings.autoReminderToggleSubtitle,
                                     style = MaterialTheme.typography.bodySmall,
@@ -619,8 +665,14 @@ fun BusinessProfileScreen(
                             }
                             Spacer(Modifier.width(10.dp))
                             Switch(
-                                checked = autoReminderEnabled,
+                                checked = canUsePro && autoReminderEnabled,
                                 onCheckedChange = { checked ->
+                                    if (!canUsePro) {
+                                        onOpenProUpgradeForFeature(
+                                            String.format(strings.proFeatureLockedUpgrade, strings.autoReminderToggleTitle)
+                                        )
+                                        return@Switch
+                                    }
                                     autoReminderEnabled = checked
                                     if (checked && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                                         !PaymentReminderScheduler.hasNotificationPermission(context)
